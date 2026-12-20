@@ -17,13 +17,15 @@ function isValidSha256(hex) {
 async function initNativeFix() {
   const sha = SO_SHA256.trim().toLowerCase();
   if (!isValidSha256(sha)) {
-    phoenix.log.warn("[BluetoothHFPFix] SO_SHA256 is not a valid 64-hex digest");
+    phoenix.log.warn(
+      "[BluetoothHFPFix] SO_SHA256 is not stamped yet; attach libbluetooth_hfp_fix-arm64.so to a release and stamp its 64-hex SHA-256"
+    );
     return;
   }
 
   const nativeApi = globalThis.phoenix?.native;
   if (!nativeApi || typeof nativeApi.load !== "function") {
-    phoenix.log.error("[BluetoothHFPFix] phoenix.native.load is not available");
+    phoenix.log.error("[BluetoothHFPFix] phoenix.native.load was not available");
     return;
   }
 
