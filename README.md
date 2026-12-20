@@ -1,6 +1,6 @@
 # Bluetooth-HFP-Fix-Sunbird
 
-A native plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), the client mod for Discord Phoenix, that keeps Bluetooth headphones in high-quality A2DP stereo during voice calls without root, APK rebuilding, or LSPlant.
+A native plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), the client mod for Discord Phoenix, that keeps Bluetooth headphones in high-quality A2DP stereo during voice calls without root or APK rebuilding.
 
 | Plugin | What it does |
 | :--- | :--- |
