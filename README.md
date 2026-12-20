@@ -10,7 +10,7 @@ A native plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), the cli
 
 ### From URL (recommended)
 
-1. Copy the release asset URL: `https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/bluetooth-hfp-fix.js`
+1. Copy the release asset URL: `https://raw.githubusercontent.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/refs/heads/main/bluetooth-hfp-fix.js`
 2. In Discord, open **Settings → Sunbird → Plugins**, paste the URL, and install.
 3. Accept the **native** permission prompt, then turn the plugin **on**.
 
