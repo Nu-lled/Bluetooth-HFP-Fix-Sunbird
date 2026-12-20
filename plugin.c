@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -26,7 +27,13 @@ typedef void (*SunbirdReplyFn)(void *slot, const uint8_t *bytes, size_t len);
 
 static SunbirdApi g_api;
 static volatile bool g_api_valid = false;
-static int32_t g_gain_pct = 200; /* 100..400, default 200% (+6 dB) */
+
+/* Live volume controls (atomic lock-free access from audio thread) */
+static int32_t g_gain_pct = 200;             /* Base boost: 100..400% (default 200% / +6 dB) */
+static int32_t g_sync_call_vol = 1;          /* 1 = sync Call slider + compensate Media slider */
+static int32_t g_effective_gain_x1000 = 2000;/* Computed linear gain * 1000 (0..8000) */
+static int32_t g_active_out_streams = 0;     /* Number of active rewritten Discord output streams */
+static int32_t g_vol_thread_started = 0;
 
 static void sb_log(uint32_t level, const char *msg) {
     if (g_api_valid && g_api.log && msg) {
@@ -175,6 +182,43 @@ static void *find_loaded_symbol(const char *lib_name, const char *sym_name, bool
     return ctx.result;
 }
 
+/* ---- Pure-C math helpers (no libm dependency) ---- */
+static bool is_finite_f(float x) {
+    return (x == x) && (x > -1e6f) && (x < 1e6f);
+}
+
+/* 10^(dB / 20) = 2^(dB / 6.0205999), accurate to <0.01 dB without libm */
+static float db_to_linear(float db) {
+    if (db <= -60.0f) return 0.0f;
+    if (db > 18.06f) db = 18.06f; /* cap at 8.0x (+18 dB) */
+
+    float x = db / 6.0205999f;
+    int n = (int)x;
+    if ((float)n > x) n -= 1; /* floor */
+    float f = x - (float)n;   /* 0 <= f < 1 */
+
+    float pow2_f = 1.0f + f * (0.6931472f + f * (0.2402265f + f * 0.0666263f));
+    float scale = 1.0f;
+    if (n > 0) {
+        for (int i = 0; i < n; i++) scale *= 2.0f;
+    } else if (n < 0) {
+        for (int i = 0; i < -n; i++) scale *= 0.5f;
+    }
+    return pow2_f * scale;
+}
+
+/* Smooth soft-clipper: linear up to 0.85, C1 asymptotic saturation toward +/-1.0 */
+static inline float soft_clip(float x) {
+    if (x > 0.85f) {
+        float t = x - 0.85f;
+        return 0.85f + (0.15f * t) / (0.15f + t);
+    } else if (x < -0.85f) {
+        float t = -x - 0.85f;
+        return -(0.85f + (0.15f * t) / (0.15f + t));
+    }
+    return x;
+}
+
 /* ---- AAudio constants & state ---- */
 #define AAUDIO_DIRECTION_OUTPUT 0
 #define AAUDIO_FORMAT_PCM_I16 1
@@ -198,6 +242,7 @@ typedef struct {
     void *user_data;
     int32_t format;
     int32_t channels;
+    float current_gain;
 } CallbackSlot;
 
 typedef struct {
@@ -218,6 +263,7 @@ typedef struct {
     int32_t orig_perf;
     int32_t format;
     int32_t channels;
+    float current_gain;
     CallbackSlot *cb_slot;
 } StreamState;
 
@@ -250,44 +296,77 @@ static int32_t (*fn_getSampleRate)(void *) = NULL;
 static int32_t (*fn_getFormat)(void *) = NULL;
 static int32_t (*fn_getChannelCount)(void *) = NULL;
 
-/* Smooth soft-clipper: linear up to 0.85, asymptotic saturation toward +/-1.0 */
-static inline float soft_clip(float x) {
-    if (x > 0.85f) {
-        float t = x - 0.85f;
-        return 0.85f + (0.15f * t) / (0.15f + t);
-    } else if (x < -0.85f) {
-        float t = -x - 0.85f;
-        return -(0.85f + (0.15f * t) / (0.15f + t));
+static float read_target_gain(void) {
+    if (!g_api_valid) return 1.0f;
+    if (__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED)) {
+        int32_t g1000 = __atomic_load_n(&g_effective_gain_x1000, __ATOMIC_RELAXED);
+        if (g1000 < 0) g1000 = 0;
+        if (g1000 > 8000) g1000 = 8000;
+        return (float)g1000 * 0.001f;
     }
-    return x;
+    int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
+    if (pct < 100) pct = 100;
+    if (pct > 400) pct = 400;
+    return (float)pct * 0.01f;
 }
 
-static void apply_pcm_gain(void *audioData, int32_t numFrames, int32_t format, int32_t channels) {
-    if (!audioData || numFrames <= 0 || channels <= 0 || !g_api_valid) return;
-    int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
-    if (pct <= 100) return;
+static void apply_pcm_gain(void *audioData, int32_t numFrames, int32_t format,
+                           int32_t channels, float *current_gain) {
+    if (!audioData || numFrames <= 0 || channels <= 0) return;
 
-    float gain = (float)pct * 0.01f;
+    float target = read_target_gain();
+    float cur = current_gain ? *current_gain : target;
+    if (cur < 0.0f) cur = target;
+
+    /* Fast path: unity gain and already settled */
+    if (cur > 0.999f && cur < 1.001f && target > 0.999f && target < 1.001f) {
+        if (current_gain) *current_gain = 1.0f;
+        return;
+    }
+
     int64_t total64 = (int64_t)numFrames * (int64_t)channels;
     if (total64 <= 0 || total64 > (1 << 20)) return;
-    int32_t total = (int32_t)total64;
+
+    /* Fast path: muted */
+    if (cur < 0.0005f && target < 0.0005f) {
+        size_t elem_sz = (format == AAUDIO_FORMAT_PCM_I16) ? sizeof(int16_t)
+                       : (format == AAUDIO_FORMAT_PCM_FLOAT) ? sizeof(float) : 0;
+        if (elem_sz > 0) memset(audioData, 0, (size_t)total64 * elem_sz);
+        if (current_gain) *current_gain = 0.0f;
+        return;
+    }
+
+    float step = (target - cur) / (float)numFrames;
 
     if (format == AAUDIO_FORMAT_PCM_I16) {
         int16_t *samples = (int16_t *)audioData;
-        float scale = gain / 32768.0f;
-        for (int32_t i = 0; i < total; i++) {
-            float v = soft_clip((float)samples[i] * scale) * 32767.0f;
-            int32_t iv = (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
-            if (iv > 32767) iv = 32767;
-            else if (iv < -32768) iv = -32768;
-            samples[i] = (int16_t)iv;
+        const float inv32768 = 1.0f / 32768.0f;
+        float g = cur;
+        for (int32_t f = 0; f < numFrames; f++) {
+            float scale = g * inv32768;
+            int32_t base = f * channels;
+            for (int32_t c = 0; c < channels; c++) {
+                float v = soft_clip((float)samples[base + c] * scale) * 32767.0f;
+                int32_t iv = (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+                if (iv > 32767) iv = 32767;
+                else if (iv < -32768) iv = -32768;
+                samples[base + c] = (int16_t)iv;
+            }
+            g += step;
         }
     } else if (format == AAUDIO_FORMAT_PCM_FLOAT) {
         float *samples = (float *)audioData;
-        for (int32_t i = 0; i < total; i++) {
-            samples[i] = soft_clip(samples[i] * gain);
+        float g = cur;
+        for (int32_t f = 0; f < numFrames; f++) {
+            int32_t base = f * channels;
+            for (int32_t c = 0; c < channels; c++) {
+                samples[base + c] = soft_clip(samples[base + c] * g);
+            }
+            g += step;
         }
     }
+
+    if (current_gain) *current_gain = target;
 }
 
 static int32_t detour_audio_data_callback(void *stream, void *userData, void *audioData, int32_t numFrames) {
@@ -306,7 +385,7 @@ static int32_t detour_audio_data_callback(void *stream, void *userData, void *au
             ch = fn_getChannelCount(stream);
             slot->channels = ch;
         }
-        apply_pcm_gain(audioData, numFrames, fmt, ch);
+        apply_pcm_gain(audioData, numFrames, fmt, ch, &slot->current_gain);
     }
     return rc;
 }
@@ -318,6 +397,7 @@ static CallbackSlot *alloc_cb_slot_locked(AAudioDataCallbackFn cb, void *user_da
             g_cb_slots[i].active = true;
             g_cb_slots[i].user_cb = cb;
             g_cb_slots[i].user_data = user_data;
+            g_cb_slots[i].current_gain = -1.0f;
             return &g_cb_slots[i];
         }
     }
@@ -355,12 +435,15 @@ static void track_stream_locked(void *s, int32_t orig_usage, int32_t orig_perf,
                                 int32_t format, int32_t channels, CallbackSlot *cb_slot) {
     for (int i = 0; i < MAX_TRACKED; i++) {
         if (g_streams[i].stream == NULL || g_streams[i].stream == s) {
+            bool is_new = (g_streams[i].stream == NULL);
             g_streams[i].stream = s;
             g_streams[i].orig_usage = orig_usage;
             g_streams[i].orig_perf = orig_perf;
             g_streams[i].format = format;
             g_streams[i].channels = channels;
+            g_streams[i].current_gain = -1.0f;
             g_streams[i].cb_slot = cb_slot;
+            if (is_new) __atomic_add_fetch(&g_active_out_streams, 1, __ATOMIC_RELAXED);
             return;
         }
     }
@@ -379,6 +462,8 @@ static CallbackSlot *remove_stream_locked(void *s) {
             CallbackSlot *slot = g_streams[i].cb_slot;
             g_streams[i].stream = NULL;
             g_streams[i].cb_slot = NULL;
+            int32_t cur = __atomic_sub_fetch(&g_active_out_streams, 1, __ATOMIC_RELAXED);
+            if (cur < 0) __atomic_store_n(&g_active_out_streams, 0, __ATOMIC_RELAXED);
             return slot;
         }
     }
@@ -524,10 +609,12 @@ static int32_t detour_openStream(void *b, void **stream_out) {
             }
         }
 
-        char logbuf[200];
+        char logbuf[220];
         snprintf(logbuf, sizeof(logbuf),
-                 "[HFPFix] AAudio OUTPUT -> GAME+LOW_LATENCY (rate=%d ch=%d fmt=%d burst=%d buf=%d gain=%d%%)",
-                 rate, ch, fmt, burst, buf, __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED));
+                 "[HFPFix] AAudio OUTPUT -> GAME+LOW_LATENCY (rate=%d ch=%d fmt=%d burst=%d buf=%d sync=%d boost=%d%%)",
+                 rate, ch, fmt, burst, buf,
+                 __atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED),
+                 __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED));
         sb_log(2, logbuf);
     } else if (cb_slot) {
         pthread_mutex_lock(&g_aaudio_mu);
@@ -541,15 +628,17 @@ static int32_t detour_openStream(void *b, void **stream_out) {
 static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames, int64_t timeoutNanos) {
     int32_t fmt = 0;
     int32_t ch = 0;
+    float cur_gain = -1.0f;
     bool tracked = false;
 
-    if (buffer && numFrames > 0 && __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED) > 100) {
+    if (buffer && numFrames > 0) {
         pthread_mutex_lock(&g_aaudio_mu);
         StreamState *st = find_stream_locked(s);
         if (st) {
             tracked = true;
             fmt = st->format;
             ch = st->channels;
+            cur_gain = st->current_gain;
         }
         pthread_mutex_unlock(&g_aaudio_mu);
     }
@@ -560,7 +649,11 @@ static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames
         static __thread uint8_t scratch[32768];
         if (bytes > 0 && bytes <= sizeof(scratch)) {
             memcpy(scratch, buffer, bytes);
-            apply_pcm_gain(scratch, numFrames, fmt, ch);
+            apply_pcm_gain(scratch, numFrames, fmt, ch, &cur_gain);
+            pthread_mutex_lock(&g_aaudio_mu);
+            StreamState *st = find_stream_locked(s);
+            if (st) st->current_gain = cur_gain;
+            pthread_mutex_unlock(&g_aaudio_mu);
             return orig_streamWrite(s, scratch, numFrames, timeoutNanos);
         }
     }
@@ -598,7 +691,6 @@ static int32_t detour_getPerformanceMode(void *s) {
 }
 
 static int32_t detour_closeStream(void *s) {
-    /* Close the AAudio stream FIRST so its callback thread stops before freeing the slot */
     int32_t rc = orig_closeStream(s);
     pthread_mutex_lock(&g_aaudio_mu);
     CallbackSlot *slot = remove_stream_locked(s);
@@ -695,7 +787,24 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
     return orig_bp_transact(self, code, data, reply, flags);
 }
 
-/* Resolve IAudioService$Stub transaction codes on a detached pthread (no app Java frames) */
+/* ---- JNI helper: resolve Binder codes + Call/Media volume sync thread ---- */
+static JavaVM *find_java_vm(void) {
+    typedef jint (*GetVMsFn)(JavaVM **, jsize, jsize *);
+    GetVMsFn get_vms = (GetVMsFn)dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
+    if (!get_vms) {
+        get_vms = (GetVMsFn)find_loaded_symbol("libart.so", "JNI_GetCreatedJavaVMs", NULL);
+    }
+    if (!get_vms) {
+        get_vms = (GetVMsFn)find_loaded_symbol("libnativehelper.so", "JNI_GetCreatedJavaVMs", NULL);
+    }
+    if (!get_vms) return NULL;
+
+    JavaVM *vm = NULL;
+    jsize count = 0;
+    if (get_vms(&vm, 1, &count) != JNI_OK || count < 1 || !vm) return NULL;
+    return vm;
+}
+
 static int32_t read_static_int(JNIEnv *env, jclass cls, const char *name) {
     jfieldID fid = (*env)->GetStaticFieldID(env, cls, name, "I");
     if ((*env)->ExceptionCheck(env)) {
@@ -705,25 +814,39 @@ static int32_t read_static_int(JNIEnv *env, jclass cls, const char *name) {
     return fid ? (*env)->GetStaticIntField(env, cls, fid) : -1;
 }
 
-static void *resolve_binder_codes_thread(void *arg) {
-    (void)arg;
-    typedef jint (*GetVMsFn)(JavaVM **, jsize, jsize *);
-    GetVMsFn get_vms = (GetVMsFn)dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
-    if (!get_vms) {
-        get_vms = (GetVMsFn)find_loaded_symbol("libart.so", "JNI_GetCreatedJavaVMs", NULL);
-    }
-    if (!get_vms) {
-        get_vms = (GetVMsFn)find_loaded_symbol("libnativehelper.so", "JNI_GetCreatedJavaVMs", NULL);
-    }
-    if (!get_vms) {
-        sb_log(1, "[HFPFix] JNI_GetCreatedJavaVMs not found; Binder codes unresolved");
-        return NULL;
+static float stream_rel_db(JNIEnv *env, jobject am, jmethodID m_get_db,
+                           jint stream_type, jint idx, jint max_idx, jint dev_type,
+                           float fallback_span_db) {
+    if (max_idx <= 0) return 0.0f;
+    if (idx >= max_idx) return 0.0f;
+
+    if (m_get_db) {
+        jfloat db_cur = (*env)->CallFloatMethod(env, am, m_get_db, stream_type, idx, dev_type);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else {
+            jfloat db_max = (*env)->CallFloatMethod(env, am, m_get_db, stream_type, max_idx, dev_type);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            } else if (is_finite_f(db_cur) && is_finite_f(db_max)) {
+                float rel = db_cur - db_max;
+                if (rel > 0.0f) rel = 0.0f;
+                return rel;
+            }
+        }
     }
 
-    JavaVM *vm = NULL;
-    jsize count = 0;
-    if (get_vms(&vm, 1, &count) != JNI_OK || count < 1 || !vm) {
-        sb_log(1, "[HFPFix] JNI_GetCreatedJavaVMs returned no JavaVM");
+    float ratio = (float)idx / (float)max_idx;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+    return -fallback_span_db * (1.0f - ratio);
+}
+
+static void *jni_worker_thread(void *arg) {
+    (void)arg;
+    JavaVM *vm = find_java_vm();
+    if (!vm) {
+        sb_log(1, "[HFPFix] JNI_GetCreatedJavaVMs not found; Binder codes & slider sync unavailable");
         return NULL;
     }
 
@@ -733,28 +856,134 @@ static void *resolve_binder_codes_thread(void *arg) {
         return NULL;
     }
 
-    jclass stub = (*env)->FindClass(env, "android/media/IAudioService$Stub");
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        stub = NULL;
-    }
-    if (stub) {
-        g_tx_setMode = read_static_int(env, stub, "TRANSACTION_setMode");
-        g_tx_setCommunicationDevice = read_static_int(env, stub, "TRANSACTION_setCommunicationDevice");
-        g_tx_startBluetoothSco = read_static_int(env, stub, "TRANSACTION_startBluetoothSco");
-        g_tx_setBluetoothScoOn = read_static_int(env, stub, "TRANSACTION_setBluetoothScoOn");
-        g_tx_setSpeakerphoneOn = read_static_int(env, stub, "TRANSACTION_setSpeakerphoneOn");
-        g_tx_requestAudioFocus = read_static_int(env, stub, "TRANSACTION_requestAudioFocus");
-        (*env)->DeleteLocalRef(env, stub);
+    /* 1. Resolve IAudioService$Stub transaction codes */
+    if ((*env)->PushLocalFrame(env, 16) == 0) {
+        jclass stub = (*env)->FindClass(env, "android/media/IAudioService$Stub");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            stub = NULL;
+        }
+        if (stub) {
+            g_tx_setMode = read_static_int(env, stub, "TRANSACTION_setMode");
+            g_tx_setCommunicationDevice = read_static_int(env, stub, "TRANSACTION_setCommunicationDevice");
+            g_tx_startBluetoothSco = read_static_int(env, stub, "TRANSACTION_startBluetoothSco");
+            g_tx_setBluetoothScoOn = read_static_int(env, stub, "TRANSACTION_setBluetoothScoOn");
+            g_tx_setSpeakerphoneOn = read_static_int(env, stub, "TRANSACTION_setSpeakerphoneOn");
+            g_tx_requestAudioFocus = read_static_int(env, stub, "TRANSACTION_requestAudioFocus");
 
-        char buf[200];
-        snprintf(buf, sizeof(buf),
-                 "[HFPFix] Binder codes: setMode=%d setCommDev=%d startSco=%d setSco=%d setSpk=%d reqFocus=%d",
-                 g_tx_setMode, g_tx_setCommunicationDevice, g_tx_startBluetoothSco,
-                 g_tx_setBluetoothScoOn, g_tx_setSpeakerphoneOn, g_tx_requestAudioFocus);
-        sb_log(2, buf);
-    } else {
-        sb_log(1, "[HFPFix] Could not find android.media.IAudioService$Stub");
+            char buf[200];
+            snprintf(buf, sizeof(buf),
+                     "[HFPFix] Binder codes: setMode=%d setCommDev=%d startSco=%d setSco=%d setSpk=%d reqFocus=%d",
+                     g_tx_setMode, g_tx_setCommunicationDevice, g_tx_startBluetoothSco,
+                     g_tx_setBluetoothScoOn, g_tx_setSpeakerphoneOn, g_tx_requestAudioFocus);
+            sb_log(2, buf);
+        } else {
+            sb_log(1, "[HFPFix] Could not find android.media.IAudioService$Stub");
+        }
+        (*env)->PopLocalFrame(env, NULL);
+    }
+
+    /* 2. Acquire AudioManager for Call-slider sync + Media-volume compensation */
+    jobject am_global = NULL;
+    jmethodID m_get_vol = NULL;
+    jmethodID m_get_max = NULL;
+    jmethodID m_get_db = NULL;
+
+    for (int attempt = 0; attempt < 20 && !am_global; attempt++) {
+        if ((*env)->PushLocalFrame(env, 16) == 0) {
+            jclass at_cls = (*env)->FindClass(env, "android/app/ActivityThread");
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); at_cls = NULL; }
+            if (at_cls) {
+                jmethodID cur_app = (*env)->GetStaticMethodID(env, at_cls, "currentApplication", "()Landroid/app/Application;");
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); cur_app = NULL; }
+                jobject app = cur_app ? (*env)->CallStaticObjectMethod(env, at_cls, cur_app) : NULL;
+                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); app = NULL; }
+                if (app) {
+                    jclass ctx_cls = (*env)->FindClass(env, "android/content/Context");
+                    jmethodID get_svc = ctx_cls ? (*env)->GetMethodID(env, ctx_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+                    jstring audio_str = (*env)->NewStringUTF(env, "audio");
+                    jobject am = (get_svc && audio_str) ? (*env)->CallObjectMethod(env, app, get_svc, audio_str) : NULL;
+                    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); am = NULL; }
+                    if (am) {
+                        jclass am_cls = (*env)->GetObjectClass(env, am);
+                        m_get_vol = (*env)->GetMethodID(env, am_cls, "getStreamVolume", "(I)I");
+                        m_get_max = (*env)->GetMethodID(env, am_cls, "getStreamMaxVolume", "(I)I");
+                        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_get_vol = NULL; }
+                        m_get_db = (*env)->GetMethodID(env, am_cls, "getStreamVolumeDb", "(III)F");
+                        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_get_db = NULL; }
+                        if (m_get_vol && m_get_max) {
+                            am_global = (*env)->NewGlobalRef(env, am);
+                        }
+                    }
+                }
+            }
+            (*env)->PopLocalFrame(env, NULL);
+        }
+        if (!am_global) usleep(250000);
+    }
+
+    if (!am_global) {
+        sb_log(1, "[HFPFix] Could not acquire AudioManager; Call-slider sync disabled");
+        (*vm)->DetachCurrentThread(vm);
+        return NULL;
+    }
+
+    sb_log(2, "[HFPFix] Call-slider sync ready");
+
+    /* 3. Poll Call + Media streams only while a Discord voice output stream is active */
+    const jint STREAM_VOICE_CALL = 0;
+    const jint STREAM_MUSIC = 3;
+    const jint TYPE_BUILTIN_EARPIECE = 1;
+    const jint TYPE_BLUETOOTH_A2DP = 8;
+
+    while (1) {
+        bool active = g_api_valid &&
+                      (__atomic_load_n(&g_active_out_streams, __ATOMIC_RELAXED) > 0) &&
+                      (__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED) != 0);
+        if (!active) {
+            usleep(500000);
+            continue;
+        }
+
+        if ((*env)->PushLocalFrame(env, 8) == 0) {
+            jint call_vol = (*env)->CallIntMethod(env, am_global, m_get_vol, STREAM_VOICE_CALL);
+            jint call_max = (*env)->CallIntMethod(env, am_global, m_get_max, STREAM_VOICE_CALL);
+            jint media_vol = (*env)->CallIntMethod(env, am_global, m_get_vol, STREAM_MUSIC);
+            jint media_max = (*env)->CallIntMethod(env, am_global, m_get_max, STREAM_MUSIC);
+
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            } else if (call_max > 0 && media_max > 0) {
+                int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
+                if (pct < 100) pct = 100;
+                if (pct > 400) pct = 400;
+                float base_boost = (float)pct * 0.01f;
+
+                float effective = 0.0f;
+                if (call_vol > 0) {
+                    float call_db = stream_rel_db(env, am_global, m_get_db,
+                                                  STREAM_VOICE_CALL, call_vol, call_max,
+                                                  TYPE_BUILTIN_EARPIECE, 30.0f);
+                    float media_db = 0.0f;
+                    if (media_vol > 0) {
+                        media_db = stream_rel_db(env, am_global, m_get_db,
+                                                 STREAM_MUSIC, media_vol, media_max,
+                                                 TYPE_BLUETOOTH_A2DP, 36.0f);
+                        /* Cap media compensation at +24 dB to avoid excessive noise floor boost */
+                        if (media_db < -24.0f) media_db = -24.0f;
+                    }
+                    float comp_db = call_db - media_db;
+                    effective = db_to_linear(comp_db) * base_boost;
+                    if (effective > 8.0f) effective = 8.0f;
+                    if (effective < 0.0f) effective = 0.0f;
+                }
+
+                __atomic_store_n(&g_effective_gain_x1000, (int32_t)(effective * 1000.0f + 0.5f), __ATOMIC_RELAXED);
+            }
+            (*env)->PopLocalFrame(env, NULL);
+        }
+
+        usleep(100000); /* 100 ms */
     }
 
     (*vm)->DetachCurrentThread(vm);
@@ -766,7 +995,7 @@ static bool hook_sym(void *target, void *detour, void **orig) {
     return g_api.hook(g_api.context, target, detour, orig) == 0;
 }
 
-/* ---- Sunbird JS -> native call export: live volume boost ---- */
+/* ---- Sunbird JS -> native call exports ---- */
 __attribute__((visibility("default")))
 void sunbird_set_gain(const uint8_t *arg, size_t len, SunbirdReplyFn reply, void *slot) {
     if (!arg || len == 0) return;
@@ -780,6 +1009,9 @@ void sunbird_set_gain(const uint8_t *arg, size_t len, SunbirdReplyFn reply, void
         if (pct < 100) pct = 100;
         if (pct > 400) pct = 400;
         __atomic_store_n(&g_gain_pct, pct, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_effective_gain_x1000, pct * 10, __ATOMIC_RELAXED);
+        }
 
         char msg[64];
         snprintf(msg, sizeof(msg), "[HFPFix] Call volume boost set to %d%%", pct);
@@ -790,6 +1022,22 @@ void sunbird_set_gain(const uint8_t *arg, size_t len, SunbirdReplyFn reply, void
             int olen = snprintf(out, sizeof(out), "%d", pct);
             if (olen > 0) reply(slot, (const uint8_t *)out, (size_t)olen);
         }
+    }
+}
+
+__attribute__((visibility("default")))
+void sunbird_set_sync(const uint8_t *arg, size_t len, SunbirdReplyFn reply, void *slot) {
+    if (!arg || len == 0) return;
+    int32_t on = (arg[0] == '1' || arg[0] == 't' || arg[0] == 'T') ? 1 : 0;
+    __atomic_store_n(&g_sync_call_vol, on, __ATOMIC_RELAXED);
+
+    char msg[64];
+    snprintf(msg, sizeof(msg), "[HFPFix] Call-slider sync %s", on ? "enabled" : "disabled");
+    sb_log(2, msg);
+
+    if (reply) {
+        const char *out = on ? "1" : "0";
+        reply(slot, (const uint8_t *)out, 1);
     }
 }
 
@@ -843,10 +1091,6 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
 
     if (bp_transact && fn_parcel_data && fn_parcel_dataSize && fn_parcel_writeInt32) {
         if (hook_sym(bp_transact, (void *)detour_bp_transact, (void **)&orig_bp_transact)) {
-            pthread_t tid;
-            if (pthread_create(&tid, NULL, resolve_binder_codes_thread, NULL) == 0) {
-                pthread_detach(tid);
-            }
             sb_log(2, "[HFPFix] libbinder.so hook active");
         } else {
             sb_log(0, "[HFPFix] api->hook failed on BpBinder::transact");
@@ -858,6 +1102,16 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
                  binder_found, bp_transact != NULL, fn_parcel_data != NULL,
                  fn_parcel_dataSize != NULL, fn_parcel_writeInt32 != NULL);
         sb_log(0, buf);
+    }
+
+    /* 3. Start single JNI worker thread for Binder code resolution & Call/Media volume sync */
+    if (__atomic_exchange_n(&g_vol_thread_started, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, jni_worker_thread, NULL) == 0) {
+            pthread_detach(tid);
+        } else {
+            __atomic_store_n(&g_vol_thread_started, 0, __ATOMIC_RELEASE);
+        }
     }
 
     return 0;
