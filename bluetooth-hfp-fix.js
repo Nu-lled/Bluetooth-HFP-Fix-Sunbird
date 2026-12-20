@@ -23,7 +23,9 @@ async function initNativeFix() {
     return;
   }
 
-  const nativeApi = globalThis.phoenix?.native;
+  const nativeApi =
+    typeof phoenix !== "undefined" && phoenix.native ? phoenix.native : null;
+
   if (!nativeApi || typeof nativeApi.load !== "function") {
     phoenix.log.error("[BluetoothHFPFix] phoenix.native.load was not available");
     return;
