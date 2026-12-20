@@ -8,7 +8,7 @@
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
 const SO_SHA256 =
-  "5d68712057a7f8b61db8a9dc6ce4565584de389f2caf33223ce5efc87fb398a5";
+  "b19db9b5a1dc7f1fa8129b5ca41df158ec9d9a03153998e6831d2f1a9256fa70";
 
 (async () => {
   if (!phoenix.native || typeof phoenix.native.load !== "function") {
