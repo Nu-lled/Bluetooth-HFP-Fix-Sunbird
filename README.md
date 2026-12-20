@@ -8,21 +8,10 @@ A native plugin for [Sunbird](https://github.com/sunbird-tools/sunbird), the cli
 
 ## Install
 
-### From URL (recommended)
-
 1. Copy the release asset URL: `https://raw.githubusercontent.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/refs/heads/main/bluetooth-hfp-fix.js`
 2. In Discord, open **Settings → Sunbird → Plugins**, paste the URL, and install.
 3. Accept the **native** permission prompt, then turn the plugin **on**.
 
-### From file
-
-1. Download `bluetooth-hfp-fix.js` and `libbluetooth_hfp_fix-arm64.so` from the latest [GitHub Release](https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest)
-2. In Discord, open **Settings → Sunbird → Plugins → Install from file** and pick `bluetooth-hfp-fix.js`.
-3. Accept the **native** permission prompt, then turn the plugin **on**.
-
-To update, push a new `v*` tag to trigger a release (or reinstall from the updated release URL)—the SHA-256 stamped in `bluetooth-hfp-fix.js` must match the published `.so`.
-
-> Plugins installed from a file or URL show as unverified: that's normal. Because this plugin declares `// @permissions native`, it loads a compiled `arm64-v8a` shared library (`libbluetooth_hfp_fix-arm64.so`) over HTTPS and verifies its SHA-256 before hooking.
 
 ## Development
 
