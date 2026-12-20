@@ -10,27 +10,22 @@ const SO_URL =
 const SO_SHA256 =
   "5d68712057a7f8b61db8a9dc6ce4565584de389f2caf33223ce5efc87fb398a5";
 
-async function sleepMs(ms) {
-  if (typeof phoenix !== "undefined" && typeof phoenix.sleep === "function") {
-    await phoenix.sleep(ms);
+(async () => {
+  if (!phoenix.native || typeof phoenix.native.load !== "function") {
+    phoenix.log.info(
+      "[BluetoothHFPFix] Waiting for native permission approval (Sunbird will reload this plugin once allowed)"
+    );
+    return;
   }
-}
 
-async function initNativeFix() {
-  for (let i = 0; i < 20; i++) {
-    const api =
-      (typeof phoenix !== "undefined" && phoenix?.native) ||
-      globalThis?.phoenix?.native;
-    if (api && typeof api.load === "function") {
-      await api.load(SO_URL, SO_SHA256);
-      phoenix.log.info("[BluetoothHFPFix] Native A2DP audio fix loaded");
-      return;
-    }
-    await sleepMs(100);
+  try {
+    const libId = await phoenix.native.load(SO_URL, SO_SHA256);
+    phoenix.log.info(
+      `[BluetoothHFPFix] Native A2DP audio fix loaded (library id ${libId})`
+    );
+  } catch (err) {
+    phoenix.log.error(
+      `[BluetoothHFPFix] Failed to load native fix: ${err?.message ?? err}`
+    );
   }
-  phoenix.log.error("[BluetoothHFPFix] phoenix.native.load was not available");
-}
-
-initNativeFix().catch((err) => {
-  phoenix.log.error(`[BluetoothHFPFix] Failed to load native fix: ${err}`);
-});
+})();
