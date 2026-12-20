@@ -2,18 +2,73 @@ name: Build & Release Sunbird Plugin
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
+    paths:
+      - 'plugin.c'
+      - 'CMakeLists.txt'
+      - 'bluetooth-hfp-fix.js'
   workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump type'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
 
 jobs:
   build:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine next version & changelog
+        id: meta
+        run: |
+          PREV_TAG=$(git tag -l '[vV]*' | awk '{v=$0; sub(/^[vV]/, "", v); print v "\t" $0}' | sort -k1,1V | tail -n1 | cut -f2)
+          BUMP="${{ inputs.bump || 'patch' }}"
+
+          if [ -z "$PREV_TAG" ]; then
+            NEW_VER="1.0.0"
+          else
+            BASE_VER="${PREV_TAG#[vV]}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
+            MAJOR=${MAJOR:-1}
+            MINOR=${MINOR:-0}
+            PATCH=${PATCH:-0}
+            case "$BUMP" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              *)     PATCH=$((PATCH + 1)) ;;
+            esac
+            NEW_VER="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          NEW_TAG="v${NEW_VER}"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "new_ver=${NEW_VER}" >> "$GITHUB_OUTPUT"
+          echo "new_tag=${NEW_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$PREV_TAG" ]; then
+            LOG=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)" | grep -v 'chore(release):' || true)
+          else
+            LOG=$(git log --no-merges --pretty=format:"- %s (%h)" | grep -v 'chore(release):' || true)
+          fi
+
+          if [ -z "$LOG" ]; then
+            LOG="- Rebuild native plugin binary"
+          fi
+          printf '%s\n' "$LOG" > changelog.md
 
       - name: Build arm64-v8a .so with Android NDK
         run: |
@@ -27,26 +82,76 @@ jobs:
           cp build-arm64/libbluetooth_hfp_fix.so libbluetooth_hfp_fix-arm64.so
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded libbluetooth_hfp_fix-arm64.so
 
-      - name: Stamp SHA-256 into bluetooth-hfp-fix.js
+      - name: Stamp version & SHA-256 into bluetooth-hfp-fix.js
+        id: stamp
         run: |
-          SHA=$(sha256sum libbluetooth_hfp_fix-arm64.so | awk '{print $1}')
-          echo "SHA256=$SHA"
-          sed -i "s/__SHA256_PLACEHOLDER__/$SHA/g" bluetooth-hfp-fix.js
+          SO_SHA=$(sha256sum libbluetooth_hfp_fix-arm64.so | awk '{print $1}')
+          NEW_VER="${{ steps.meta.outputs.new_ver }}"
+
+          sed -i -E "s|^// @version .*|// @version ${NEW_VER}|" bluetooth-hfp-fix.js
+          sed -i -E "s/(__SHA256_PLACEHOLDER__|[0-9a-fA-F]{64})/${SO_SHA}/g" bluetooth-hfp-fix.js
           sed -i "s|Nu-lled/Bluetooth-HFP-Fix-Sunbird|${GITHUB_REPOSITORY}|g" bluetooth-hfp-fix.js
 
+          grep -q "$SO_SHA" bluetooth-hfp-fix.js || { echo "Failed to stamp SHA-256"; exit 1; }
+
+          JS_SHA=$(sha256sum bluetooth-hfp-fix.js | awk '{print $1}')
+          SO_SIZE=$(stat -c%s libbluetooth_hfp_fix-arm64.so)
+          JS_SIZE=$(stat -c%s bluetooth-hfp-fix.js)
+
+          echo "so_sha=${SO_SHA}" >> "$GITHUB_OUTPUT"
+          echo "js_sha=${JS_SHA}" >> "$GITHUB_OUTPUT"
+          echo "so_size=${SO_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "js_size=${JS_SIZE}" >> "$GITHUB_OUTPUT"
+
+      - name: Commit updated bluetooth-hfp-fix.js & push tag
+        run: |
+          NEW_TAG="${{ steps.meta.outputs.new_tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet bluetooth-hfp-fix.js; then
+            git add bluetooth-hfp-fix.js
+            git commit -m "chore(release): ${NEW_TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          git tag -a "$NEW_TAG" -m "Release ${NEW_TAG}"
+          git push origin "$NEW_TAG"
+
+      - name: Build release notes
+        run: |
+          NEW_TAG="${{ steps.meta.outputs.new_tag }}"
+          PREV_TAG="${{ steps.meta.outputs.prev_tag }}"
+          SO_SHA="${{ steps.stamp.outputs.so_sha }}"
+          JS_SHA="${{ steps.stamp.outputs.js_sha }}"
+          SO_SIZE="${{ steps.stamp.outputs.so_size }}"
+          JS_SIZE="${{ steps.stamp.outputs.js_size }}"
+
+          cat <<EOF > release-notes.md
+          ## Changes
+          $(cat changelog.md)
+
+          ## Files
+          | File | Size | SHA-256 |
+          | :--- | ---: | :--- |
+          | \`libbluetooth_hfp_fix-arm64.so\` | ${SO_SIZE} B | \`${SO_SHA}\` |
+          | \`bluetooth-hfp-fix.js\` | ${JS_SIZE} B | \`${JS_SHA}\` |
+
+          ## Install URL
+          \`https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/bluetooth-hfp-fix.js\`
+          EOF
+
+          if [ -n "$PREV_TAG" ]; then
+            echo "" >> release-notes.md
+            echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${NEW_TAG}" >> release-notes.md
+          fi
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.new_tag }}
+          name: Bluetooth HFP Fix ${{ steps.meta.outputs.new_tag }}
+          body_path: release-notes.md
           files: |
-            libbluetooth_hfp_fix-arm64.so
-            bluetooth-hfp-fix.js
-
-      - name: Upload Build Artifacts (manual runs)
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: bluetooth-hfp-fix-release
-          path: |
             libbluetooth_hfp_fix-arm64.so
             bluetooth-hfp-fix.js
