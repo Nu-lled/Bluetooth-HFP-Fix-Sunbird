@@ -7,7 +7,7 @@
 
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
-const SO_SHA256 = "__SHA256_PLACEHOLDER__";
+const SO_SHA256 = "5d68712057a7f8b61db8a9dc6ce4565584de389f2caf33223ce5efc87fb398a5";
 
 function isValidSha256(hex) {
   return typeof hex === "string" && /^[0-9a-fA-F]{64}$/.test(hex.trim());
