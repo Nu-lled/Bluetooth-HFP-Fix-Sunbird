@@ -4,8 +4,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
 #include <pthread.h>
 #include <jni.h>
+
+#ifndef DT_GNU_HASH
+#define DT_GNU_HASH 0x6ffffef5
+#endif
 
 /* ---- Sunbird Native ABI v1 (crates/runtime/src/native.rs) ---- */
 typedef struct {
@@ -16,12 +22,154 @@ typedef struct {
     int32_t (*unhook)(uintptr_t context, void *target);
 } SunbirdApi;
 
-static const SunbirdApi *g_api = NULL;
+static SunbirdApi g_api;
+static volatile bool g_api_valid = false;
 
 static void sb_log(uint32_t level, const char *msg) {
-    if (g_api && g_api->log && msg) {
-        g_api->log(g_api->context, level, (const uint8_t *)msg, strlen(msg));
+    if (g_api_valid && g_api.log && msg) {
+        g_api.log(g_api.context, level, (const uint8_t *)msg, strlen(msg));
     }
+}
+
+/* ---- Namespace-free ELF symbol lookup via dl_iterate_phdr ---- */
+typedef struct {
+    const char *lib_name;
+    const char *sym_name;
+    void *result;
+    bool lib_found;
+} ElfLookupCtx;
+
+static bool ends_with(const char *str, const char *suffix) {
+    if (!str || !suffix) return false;
+    size_t slen = strlen(str);
+    size_t flen = strlen(suffix);
+    if (flen > slen) return false;
+    return memcmp(str + slen - flen, suffix, flen) == 0;
+}
+
+static uint32_t gnu_hash_str(const char *s) {
+    uint32_t h = 5381;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h = (h << 5) + h + *p;
+    }
+    return h;
+}
+
+static uint32_t sysv_hash_str(const char *s) {
+    uint32_t h = 0, g;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h = (h << 4) + *p;
+        g = h & 0xf0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+
+static uintptr_t resolve_dyn_ptr(uintptr_t bias, uintptr_t val) {
+    if (!val) return 0;
+    return (val < bias) ? (bias + val) : val;
+}
+
+static int elf_lookup_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    ElfLookupCtx *ctx = (ElfLookupCtx *)data;
+    if (!info->dlpi_name || !info->dlpi_name[0]) return 0;
+
+    size_t nlen = strlen(info->dlpi_name);
+    size_t llen = strlen(ctx->lib_name);
+    if (!ends_with(info->dlpi_name, ctx->lib_name)) return 0;
+    if (nlen > llen && info->dlpi_name[nlen - llen - 1] != '/') return 0;
+
+    ctx->lib_found = true;
+    uintptr_t bias = (uintptr_t)info->dlpi_addr;
+    const ElfW(Dyn) *dyn = NULL;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn) *)(bias + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    uintptr_t strtab_addr = 0;
+    uintptr_t symtab_addr = 0;
+    uintptr_t gnu_hash_addr = 0;
+    uintptr_t sysv_hash_addr = 0;
+
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        switch (d->d_tag) {
+            case DT_STRTAB:   strtab_addr    = resolve_dyn_ptr(bias, d->d_un.d_ptr); break;
+            case DT_SYMTAB:   symtab_addr    = resolve_dyn_ptr(bias, d->d_un.d_ptr); break;
+            case DT_GNU_HASH: gnu_hash_addr  = resolve_dyn_ptr(bias, d->d_un.d_ptr); break;
+            case DT_HASH:     sysv_hash_addr = resolve_dyn_ptr(bias, d->d_un.d_ptr); break;
+            default: break;
+        }
+    }
+
+    if (!strtab_addr || !symtab_addr) return 0;
+    const char *strtab = (const char *)strtab_addr;
+    const ElfW(Sym) *symtab = (const ElfW(Sym) *)symtab_addr;
+
+    if (gnu_hash_addr) {
+        const uint32_t *gh = (const uint32_t *)gnu_hash_addr;
+        uint32_t nbuckets = gh[0];
+        uint32_t symoffset = gh[1];
+        uint32_t bloom_size = gh[2];
+        const uintptr_t *bloom = (const uintptr_t *)(gh + 4);
+        const uint32_t *buckets = (const uint32_t *)(bloom + bloom_size);
+        const uint32_t *chain = buckets + nbuckets;
+
+        if (nbuckets > 0) {
+            uint32_t h = gnu_hash_str(ctx->sym_name);
+            uint32_t idx = buckets[h % nbuckets];
+            if (idx >= symoffset) {
+                for (;; idx++) {
+                    uint32_t ch = chain[idx - symoffset];
+                    if (((ch ^ h) & ~1u) == 0) {
+                        const ElfW(Sym) *s = &symtab[idx];
+                        if (s->st_shndx != SHN_UNDEF &&
+                            strcmp(strtab + s->st_name, ctx->sym_name) == 0) {
+                            ctx->result = (void *)(bias + s->st_value);
+                            return 1;
+                        }
+                    }
+                    if (ch & 1u) break;
+                }
+            }
+        }
+    }
+
+    if (sysv_hash_addr) {
+        const uint32_t *sh = (const uint32_t *)sysv_hash_addr;
+        uint32_t nbucket = sh[0];
+        uint32_t nchain = sh[1];
+        const uint32_t *buckets = sh + 2;
+        const uint32_t *chains = buckets + nbucket;
+
+        if (nbucket > 0 && nchain > 0) {
+            uint32_t h = sysv_hash_str(ctx->sym_name);
+            for (uint32_t idx = buckets[h % nbucket];
+                 idx != 0 && idx < nchain;
+                 idx = chains[idx]) {
+                const ElfW(Sym) *s = &symtab[idx];
+                if (s->st_shndx != SHN_UNDEF &&
+                    strcmp(strtab + s->st_name, ctx->sym_name) == 0) {
+                    ctx->result = (void *)(bias + s->st_value);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+static void *find_loaded_symbol(const char *lib_name, const char *sym_name, bool *found_lib) {
+    ElfLookupCtx ctx = { lib_name, sym_name, NULL, false };
+    dl_iterate_phdr(elf_lookup_cb, &ctx);
+    if (found_lib) *found_lib = ctx.lib_found;
+    return ctx.result;
 }
 
 /* ---- AAudio constants & state ---- */
@@ -206,7 +354,7 @@ static int32_t detour_openStream(void *b, void **stream_out) {
 
     if (rewrote) {
         g_in_internal = 1;
-        orig_setUsage(b, AAUDIO_USAGE_GAME);
+        if (orig_setUsage) orig_setUsage(b, AAUDIO_USAGE_GAME);
         if (orig_setPerformanceMode) orig_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
         if (orig_setSharingMode) orig_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         if (orig_setDeviceId && orig_dev != 0) orig_setDeviceId(b, 0);
@@ -313,11 +461,12 @@ static int find_audio_service_token_end(const uint8_t *buf, size_t len) {
 
 static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, void *reply, uint32_t flags) {
     int32_t c = (int32_t)code;
-    bool is_target = (c == g_tx_setMode) ||
-                     (c == g_tx_setCommunicationDevice) ||
-                     (c == g_tx_startBluetoothSco) ||
-                     (c == g_tx_setBluetoothScoOn) ||
-                     (c == g_tx_setSpeakerphoneOn);
+    bool is_target = (c > 0) &&
+                     ((c == g_tx_setMode) ||
+                      (c == g_tx_setCommunicationDevice) ||
+                      (c == g_tx_startBluetoothSco) ||
+                      (c == g_tx_setBluetoothScoOn) ||
+                      (c == g_tx_setSpeakerphoneOn));
 
     if (is_target && data && fn_parcel_data && fn_parcel_dataSize) {
         const uint8_t *raw = fn_parcel_data(data);
@@ -332,6 +481,7 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
             if (c == g_tx_setMode) {
                 if (arg0 == 3 /* MODE_IN_COMMUNICATION */) {
                     if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
+                    sb_log(2, "[HFPFix] Blocked IAudioService.setMode(MODE_IN_COMMUNICATION)");
                     return 0;
                 }
             } else if (c == g_tx_setCommunicationDevice) {
@@ -339,13 +489,16 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
                     fn_parcel_writeInt32(reply, 0); /* no exception */
                     fn_parcel_writeInt32(reply, 1); /* return true */
                 }
+                sb_log(2, "[HFPFix] Blocked IAudioService.setCommunicationDevice");
                 return 0;
             } else if (c == g_tx_startBluetoothSco) {
                 if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
+                sb_log(2, "[HFPFix] Blocked IAudioService.startBluetoothSco");
                 return 0;
             } else if (c == g_tx_setBluetoothScoOn || c == g_tx_setSpeakerphoneOn) {
                 if (arg0 != 0) {
                     if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
+                    sb_log(2, "[HFPFix] Blocked IAudioService SCO/speakerphone switch");
                     return 0;
                 }
             }
@@ -370,8 +523,10 @@ static void *resolve_binder_codes_thread(void *arg) {
     typedef jint (*GetVMsFn)(JavaVM **, jsize, jsize *);
     GetVMsFn get_vms = (GetVMsFn)dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
     if (!get_vms) {
-        void *art = dlopen("libart.so", RTLD_NOW | RTLD_NOLOAD);
-        if (art) get_vms = (GetVMsFn)dlsym(art, "JNI_GetCreatedJavaVMs");
+        get_vms = (GetVMsFn)find_loaded_symbol("libart.so", "JNI_GetCreatedJavaVMs", NULL);
+    }
+    if (!get_vms) {
+        get_vms = (GetVMsFn)find_loaded_symbol("libnativehelper.so", "JNI_GetCreatedJavaVMs", NULL);
     }
     if (!get_vms) {
         sb_log(1, "[HFPFix] JNI_GetCreatedJavaVMs not found; Binder codes unresolved");
@@ -380,10 +535,16 @@ static void *resolve_binder_codes_thread(void *arg) {
 
     JavaVM *vm = NULL;
     jsize count = 0;
-    if (get_vms(&vm, 1, &count) != JNI_OK || count < 1 || !vm) return NULL;
+    if (get_vms(&vm, 1, &count) != JNI_OK || count < 1 || !vm) {
+        sb_log(1, "[HFPFix] JNI_GetCreatedJavaVMs returned no JavaVM");
+        return NULL;
+    }
 
     JNIEnv *env = NULL;
-    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK || !env) return NULL;
+    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK || !env) {
+        sb_log(1, "[HFPFix] AttachCurrentThread failed");
+        return NULL;
+    }
 
     jclass stub = (*env)->FindClass(env, "android/media/IAudioService$Stub");
     if ((*env)->ExceptionCheck(env)) {
@@ -412,66 +573,72 @@ static void *resolve_binder_codes_thread(void *arg) {
     return NULL;
 }
 
+static bool hook_sym(void *target, void *detour, void **orig) {
+    if (!target || !g_api.hook) return false;
+    return g_api.hook(g_api.context, target, detour, orig) == 0;
+}
+
 /* ---- Sunbird entrypoints ---- */
 __attribute__((visibility("default")))
 int32_t sunbird_native_init(const SunbirdApi *api) {
     if (!api || api->version < 1 || !api->hook) return -1;
-    g_api = api;
+    g_api = *api;
+    g_api_valid = true;
 
     /* 1. Hook libaaudio.so */
     void *aaudio = dlopen("libaaudio.so", RTLD_NOW);
     if (aaudio) {
-        void *p;
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_setDirection")))
-            api->hook(api->context, p, (void *)detour_setDirection, (void **)&orig_setDirection);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_setInputPreset")))
-            api->hook(api->context, p, (void *)detour_setInputPreset, (void **)&orig_setInputPreset);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_setUsage")))
-            api->hook(api->context, p, (void *)detour_setUsage, (void **)&orig_setUsage);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_setPerformanceMode")))
-            api->hook(api->context, p, (void *)detour_setPerformanceMode, (void **)&orig_setPerformanceMode);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_setSharingMode")))
-            api->hook(api->context, p, (void *)detour_setSharingMode, (void **)&orig_setSharingMode);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_setDeviceId")))
-            api->hook(api->context, p, (void *)detour_setDeviceId, (void **)&orig_setDeviceId);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_openStream")))
-            api->hook(api->context, p, (void *)detour_openStream, (void **)&orig_openStream);
-        if ((p = dlsym(aaudio, "AAudioStreamBuilder_delete")))
-            api->hook(api->context, p, (void *)detour_deleteBuilder, (void **)&orig_deleteBuilder);
-        if ((p = dlsym(aaudio, "AAudioStream_getUsage")))
-            api->hook(api->context, p, (void *)detour_getUsage, (void **)&orig_getUsage);
-        if ((p = dlsym(aaudio, "AAudioStream_getPerformanceMode")))
-            api->hook(api->context, p, (void *)detour_getPerformanceMode, (void **)&orig_getPerformanceMode);
-        if ((p = dlsym(aaudio, "AAudioStream_close")))
-            api->hook(api->context, p, (void *)detour_closeStream, (void **)&orig_closeStream);
+        int hooked = 0;
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setDirection"), (void *)detour_setDirection, (void **)&orig_setDirection);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setInputPreset"), (void *)detour_setInputPreset, (void **)&orig_setInputPreset);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setUsage"), (void *)detour_setUsage, (void **)&orig_setUsage);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setPerformanceMode"), (void *)detour_setPerformanceMode, (void **)&orig_setPerformanceMode);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setSharingMode"), (void *)detour_setSharingMode, (void **)&orig_setSharingMode);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setDeviceId"), (void *)detour_setDeviceId, (void **)&orig_setDeviceId);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_openStream"), (void *)detour_openStream, (void **)&orig_openStream);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_delete"), (void *)detour_deleteBuilder, (void **)&orig_deleteBuilder);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStream_getUsage"), (void *)detour_getUsage, (void **)&orig_getUsage);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStream_getPerformanceMode"), (void *)detour_getPerformanceMode, (void **)&orig_getPerformanceMode);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStream_close"), (void *)detour_closeStream, (void **)&orig_closeStream);
 
         fn_setBufferSizeInFrames = dlsym(aaudio, "AAudioStream_setBufferSizeInFrames");
         fn_getBufferSizeInFrames = dlsym(aaudio, "AAudioStream_getBufferSizeInFrames");
         fn_getBufferCapacityInFrames = dlsym(aaudio, "AAudioStream_getBufferCapacityInFrames");
         fn_getFramesPerBurst = dlsym(aaudio, "AAudioStream_getFramesPerBurst");
         fn_getSampleRate = dlsym(aaudio, "AAudioStream_getSampleRate");
-        sb_log(2, "[HFPFix] libaaudio.so hooks active");
+
+        char buf[96];
+        snprintf(buf, sizeof(buf), "[HFPFix] libaaudio.so hooks active (%d/11)", hooked);
+        sb_log(2, buf);
     } else {
         sb_log(0, "[HFPFix] Failed to open libaaudio.so");
     }
 
-    /* 2. Hook libbinder.so (BpBinder::transact) */
-    void *binder = dlopen("libbinder.so", RTLD_NOW);
-    if (binder) {
-        fn_parcel_data = dlsym(binder, "_ZNK7android6Parcel4dataEv");
-        fn_parcel_dataSize = dlsym(binder, "_ZNK7android6Parcel8dataSizeEv");
-        fn_parcel_writeInt32 = dlsym(binder, "_ZN7android6Parcel10writeInt32Ei");
-        void *bp_transact = dlsym(binder, "_ZN7android8BpBinder8transactEjRKNS_6ParcelEPS1_j");
-        if (bp_transact && fn_parcel_data && fn_parcel_dataSize && fn_parcel_writeInt32) {
-            api->hook(api->context, bp_transact, (void *)detour_bp_transact, (void **)&orig_bp_transact);
+    /* 2. Hook libbinder.so (BpBinder::transact) without namespace-blocked dlopen */
+    bool binder_found = false;
+    void *bp_transact = find_loaded_symbol(
+        "libbinder.so", "_ZN7android8BpBinder8transactEjRKNS_6ParcelEPS1_j", &binder_found);
+    fn_parcel_data = find_loaded_symbol("libbinder.so", "_ZNK7android6Parcel4dataEv", NULL);
+    fn_parcel_dataSize = find_loaded_symbol("libbinder.so", "_ZNK7android6Parcel8dataSizeEv", NULL);
+    fn_parcel_writeInt32 = find_loaded_symbol("libbinder.so", "_ZN7android6Parcel10writeInt32Ei", NULL);
+
+    if (bp_transact && fn_parcel_data && fn_parcel_dataSize && fn_parcel_writeInt32) {
+        if (hook_sym(bp_transact, (void *)detour_bp_transact, (void **)&orig_bp_transact)) {
             pthread_t tid;
             if (pthread_create(&tid, NULL, resolve_binder_codes_thread, NULL) == 0) {
                 pthread_detach(tid);
             }
             sb_log(2, "[HFPFix] libbinder.so hook active");
         } else {
-            sb_log(1, "[HFPFix] Missing libbinder.so symbols");
+            sb_log(0, "[HFPFix] api->hook failed on BpBinder::transact");
         }
+    } else {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "[HFPFix] libbinder.so lookup failed (lib=%d tx=%d data=%d size=%d w32=%d)",
+                 binder_found, bp_transact != NULL, fn_parcel_data != NULL,
+                 fn_parcel_dataSize != NULL, fn_parcel_writeInt32 != NULL);
+        sb_log(0, buf);
     }
 
     return 0;
@@ -480,5 +647,5 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
 __attribute__((visibility("default")))
 void sunbird_native_unload(void) {
     sb_log(2, "[HFPFix] Unloading");
-    g_api = NULL;
+    g_api_valid = false;
 }
