@@ -10,29 +10,25 @@ const SO_URL =
 const SO_SHA256 =
   "5d68712057a7f8b61db8a9dc6ce4565584de389f2caf33223ce5efc87fb398a5";
 
-function isValidSha256(hex) {
-  return typeof hex === "string" && /^[0-9a-fA-F]{64}$/.test(hex.trim());
+async function sleepMs(ms) {
+  if (typeof phoenix !== "undefined" && typeof phoenix.sleep === "function") {
+    await phoenix.sleep(ms);
+  }
 }
 
 async function initNativeFix() {
-  const sha = SO_SHA256.trim().toLowerCase();
-  if (!isValidSha256(sha)) {
-    phoenix.log.warn(
-      "[BluetoothHFPFix] SO_SHA256 is not stamped yet; attach libbluetooth_hfp_fix-arm64.so to a release and stamp its 64-hex SHA-256"
-    );
-    return;
+  for (let i = 0; i < 20; i++) {
+    const api =
+      (typeof phoenix !== "undefined" && phoenix?.native) ||
+      globalThis?.phoenix?.native;
+    if (api && typeof api.load === "function") {
+      await api.load(SO_URL, SO_SHA256);
+      phoenix.log.info("[BluetoothHFPFix] Native A2DP audio fix loaded");
+      return;
+    }
+    await sleepMs(100);
   }
-
-  const nativeApi =
-    typeof phoenix !== "undefined" && phoenix.native ? phoenix.native : null;
-
-  if (!nativeApi || typeof nativeApi.load !== "function") {
-    phoenix.log.error("[BluetoothHFPFix] phoenix.native.load was not available");
-    return;
-  }
-
-  await nativeApi.load(SO_URL, sha);
-  phoenix.log.info("[BluetoothHFPFix] Native A2DP audio fix loaded");
+  phoenix.log.error("[BluetoothHFPFix] phoenix.native.load was not available");
 }
 
 initNativeFix().catch((err) => {
