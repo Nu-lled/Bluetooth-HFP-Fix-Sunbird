@@ -22,8 +22,11 @@ typedef struct {
     int32_t (*unhook)(uintptr_t context, void *target);
 } SunbirdApi;
 
+typedef void (*SunbirdReplyFn)(void *slot, const uint8_t *bytes, size_t len);
+
 static SunbirdApi g_api;
 static volatile bool g_api_valid = false;
+static int32_t g_gain_pct = 200; /* 100..400, default 200% (+6 dB) */
 
 static void sb_log(uint32_t level, const char *msg) {
     if (g_api_valid && g_api.log && msg) {
@@ -174,6 +177,8 @@ static void *find_loaded_symbol(const char *lib_name, const char *sym_name, bool
 
 /* ---- AAudio constants & state ---- */
 #define AAUDIO_DIRECTION_OUTPUT 0
+#define AAUDIO_FORMAT_PCM_I16 1
+#define AAUDIO_FORMAT_PCM_FLOAT 2
 #define AAUDIO_USAGE_MEDIA 1
 #define AAUDIO_USAGE_VOICE_COMMUNICATION 2
 #define AAUDIO_USAGE_GAME 14
@@ -185,6 +190,16 @@ static void *find_loaded_symbol(const char *lib_name, const char *sym_name, bool
 
 #define MAX_TRACKED 64
 
+typedef int32_t (*AAudioDataCallbackFn)(void *stream, void *userData, void *audioData, int32_t numFrames);
+
+typedef struct {
+    bool active;
+    AAudioDataCallbackFn user_cb;
+    void *user_data;
+    int32_t format;
+    int32_t channels;
+} CallbackSlot;
+
 typedef struct {
     void *builder;
     int32_t direction;
@@ -193,17 +208,23 @@ typedef struct {
     int32_t device_id;
     int32_t perf_mode;
     int32_t sharing_mode;
+    AAudioDataCallbackFn user_cb;
+    void *user_data;
 } BuilderState;
 
 typedef struct {
     void *stream;
     int32_t orig_usage;
     int32_t orig_perf;
+    int32_t format;
+    int32_t channels;
+    CallbackSlot *cb_slot;
 } StreamState;
 
 static pthread_mutex_t g_aaudio_mu = PTHREAD_MUTEX_INITIALIZER;
 static BuilderState g_builders[MAX_TRACKED];
 static StreamState g_streams[MAX_TRACKED];
+static CallbackSlot g_cb_slots[MAX_TRACKED];
 static __thread int g_in_internal = 0;
 
 /* Original AAudio function pointers */
@@ -213,17 +234,95 @@ static void (*orig_setUsage)(void *, int32_t) = NULL;
 static void (*orig_setPerformanceMode)(void *, int32_t) = NULL;
 static void (*orig_setSharingMode)(void *, int32_t) = NULL;
 static void (*orig_setDeviceId)(void *, int32_t) = NULL;
+static void (*orig_setDataCallback)(void *, AAudioDataCallbackFn, void *) = NULL;
 static int32_t (*orig_openStream)(void *, void **) = NULL;
 static int32_t (*orig_deleteBuilder)(void *) = NULL;
 static int32_t (*orig_getUsage)(void *) = NULL;
 static int32_t (*orig_getPerformanceMode)(void *) = NULL;
 static int32_t (*orig_closeStream)(void *) = NULL;
+static int32_t (*orig_streamWrite)(void *, const void *, int32_t, int64_t) = NULL;
 
 static int32_t (*fn_setBufferSizeInFrames)(void *, int32_t) = NULL;
 static int32_t (*fn_getBufferSizeInFrames)(void *) = NULL;
 static int32_t (*fn_getBufferCapacityInFrames)(void *) = NULL;
 static int32_t (*fn_getFramesPerBurst)(void *) = NULL;
 static int32_t (*fn_getSampleRate)(void *) = NULL;
+static int32_t (*fn_getFormat)(void *) = NULL;
+static int32_t (*fn_getChannelCount)(void *) = NULL;
+
+/* Smooth soft-clipper: linear up to 0.85, asymptotic saturation toward +/-1.0 */
+static inline float soft_clip(float x) {
+    if (x > 0.85f) {
+        float t = x - 0.85f;
+        return 0.85f + (0.15f * t) / (0.15f + t);
+    } else if (x < -0.85f) {
+        float t = -x - 0.85f;
+        return -(0.85f + (0.15f * t) / (0.15f + t));
+    }
+    return x;
+}
+
+static void apply_pcm_gain(void *audioData, int32_t numFrames, int32_t format, int32_t channels) {
+    if (!audioData || numFrames <= 0 || channels <= 0 || !g_api_valid) return;
+    int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
+    if (pct <= 100) return;
+
+    float gain = (float)pct * 0.01f;
+    int64_t total64 = (int64_t)numFrames * (int64_t)channels;
+    if (total64 <= 0 || total64 > (1 << 20)) return;
+    int32_t total = (int32_t)total64;
+
+    if (format == AAUDIO_FORMAT_PCM_I16) {
+        int16_t *samples = (int16_t *)audioData;
+        float scale = gain / 32768.0f;
+        for (int32_t i = 0; i < total; i++) {
+            float v = soft_clip((float)samples[i] * scale) * 32767.0f;
+            int32_t iv = (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+            if (iv > 32767) iv = 32767;
+            else if (iv < -32768) iv = -32768;
+            samples[i] = (int16_t)iv;
+        }
+    } else if (format == AAUDIO_FORMAT_PCM_FLOAT) {
+        float *samples = (float *)audioData;
+        for (int32_t i = 0; i < total; i++) {
+            samples[i] = soft_clip(samples[i] * gain);
+        }
+    }
+}
+
+static int32_t detour_audio_data_callback(void *stream, void *userData, void *audioData, int32_t numFrames) {
+    CallbackSlot *slot = (CallbackSlot *)userData;
+    if (!slot || !slot->user_cb) return 1; /* AAUDIO_CALLBACK_RESULT_STOP */
+
+    int32_t rc = slot->user_cb(stream, slot->user_data, audioData, numFrames);
+    if (rc == 0 && audioData && numFrames > 0) {
+        int32_t fmt = slot->format;
+        int32_t ch = slot->channels;
+        if (fmt == 0 && fn_getFormat) {
+            fmt = fn_getFormat(stream);
+            slot->format = fmt;
+        }
+        if (ch <= 0 && fn_getChannelCount) {
+            ch = fn_getChannelCount(stream);
+            slot->channels = ch;
+        }
+        apply_pcm_gain(audioData, numFrames, fmt, ch);
+    }
+    return rc;
+}
+
+static CallbackSlot *alloc_cb_slot_locked(AAudioDataCallbackFn cb, void *user_data) {
+    for (int i = 0; i < MAX_TRACKED; i++) {
+        if (!g_cb_slots[i].active) {
+            memset(&g_cb_slots[i], 0, sizeof(CallbackSlot));
+            g_cb_slots[i].active = true;
+            g_cb_slots[i].user_cb = cb;
+            g_cb_slots[i].user_data = user_data;
+            return &g_cb_slots[i];
+        }
+    }
+    return NULL;
+}
 
 static BuilderState *get_builder_locked(void *b) {
     int free_idx = -1;
@@ -252,12 +351,16 @@ static void remove_builder_locked(void *b) {
     }
 }
 
-static void track_stream_locked(void *s, int32_t orig_usage, int32_t orig_perf) {
+static void track_stream_locked(void *s, int32_t orig_usage, int32_t orig_perf,
+                                int32_t format, int32_t channels, CallbackSlot *cb_slot) {
     for (int i = 0; i < MAX_TRACKED; i++) {
         if (g_streams[i].stream == NULL || g_streams[i].stream == s) {
             g_streams[i].stream = s;
             g_streams[i].orig_usage = orig_usage;
             g_streams[i].orig_perf = orig_perf;
+            g_streams[i].format = format;
+            g_streams[i].channels = channels;
+            g_streams[i].cb_slot = cb_slot;
             return;
         }
     }
@@ -270,13 +373,16 @@ static StreamState *find_stream_locked(void *s) {
     return NULL;
 }
 
-static void remove_stream_locked(void *s) {
+static CallbackSlot *remove_stream_locked(void *s) {
     for (int i = 0; i < MAX_TRACKED; i++) {
         if (g_streams[i].stream == s) {
+            CallbackSlot *slot = g_streams[i].cb_slot;
             g_streams[i].stream = NULL;
-            return;
+            g_streams[i].cb_slot = NULL;
+            return slot;
         }
     }
+    return NULL;
 }
 
 /* ---- AAudio detours ---- */
@@ -344,11 +450,25 @@ static void detour_setDeviceId(void *b, int32_t dev) {
     orig_setDeviceId(b, dev);
 }
 
+static void detour_setDataCallback(void *b, AAudioDataCallbackFn cb, void *userData) {
+    if (!g_in_internal) {
+        pthread_mutex_lock(&g_aaudio_mu);
+        BuilderState *st = get_builder_locked(b);
+        if (st) {
+            st->user_cb = cb;
+            st->user_data = userData;
+        }
+        pthread_mutex_unlock(&g_aaudio_mu);
+    }
+    orig_setDataCallback(b, cb, userData);
+}
+
 static int32_t detour_openStream(void *b, void **stream_out) {
     bool rewrote = false;
     int32_t orig_usage = 0;
     int32_t orig_perf = 10;
     int32_t orig_dev = 0;
+    CallbackSlot *cb_slot = NULL;
 
     pthread_mutex_lock(&g_aaudio_mu);
     BuilderState *st = get_builder_locked(b);
@@ -358,6 +478,9 @@ static int32_t detour_openStream(void *b, void **stream_out) {
         orig_perf = st->perf_mode;
         orig_dev = st->device_id;
         rewrote = true;
+        if (st->user_cb && orig_setDataCallback) {
+            cb_slot = alloc_cb_slot_locked(st->user_cb, st->user_data);
+        }
     }
     pthread_mutex_unlock(&g_aaudio_mu);
 
@@ -367,6 +490,9 @@ static int32_t detour_openStream(void *b, void **stream_out) {
         if (orig_setPerformanceMode) orig_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
         if (orig_setSharingMode) orig_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         if (orig_setDeviceId && orig_dev != 0) orig_setDeviceId(b, 0);
+        if (cb_slot && orig_setDataCallback) {
+            orig_setDataCallback(b, detour_audio_data_callback, cb_slot);
+        }
         g_in_internal = 0;
     }
 
@@ -374,8 +500,15 @@ static int32_t detour_openStream(void *b, void **stream_out) {
 
     if (rewrote && rc == 0 && stream_out && *stream_out) {
         void *s = *stream_out;
+        int32_t fmt = fn_getFormat ? fn_getFormat(s) : 0;
+        int32_t ch = fn_getChannelCount ? fn_getChannelCount(s) : 0;
+        if (cb_slot) {
+            cb_slot->format = fmt;
+            cb_slot->channels = ch;
+        }
+
         pthread_mutex_lock(&g_aaudio_mu);
-        track_stream_locked(s, orig_usage, orig_perf);
+        track_stream_locked(s, orig_usage, orig_perf, fmt, ch, cb_slot);
         pthread_mutex_unlock(&g_aaudio_mu);
 
         int32_t burst = fn_getFramesPerBurst ? fn_getFramesPerBurst(s) : -1;
@@ -391,14 +524,48 @@ static int32_t detour_openStream(void *b, void **stream_out) {
             }
         }
 
-        char logbuf[160];
+        char logbuf[200];
         snprintf(logbuf, sizeof(logbuf),
-                 "[HFPFix] AAudio OUTPUT -> GAME+LOW_LATENCY (rate=%d burst=%d cap=%d buf=%d)",
-                 rate, burst, cap, buf);
+                 "[HFPFix] AAudio OUTPUT -> GAME+LOW_LATENCY (rate=%d ch=%d fmt=%d burst=%d buf=%d gain=%d%%)",
+                 rate, ch, fmt, burst, buf, __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED));
         sb_log(2, logbuf);
+    } else if (cb_slot) {
+        pthread_mutex_lock(&g_aaudio_mu);
+        cb_slot->active = false;
+        pthread_mutex_unlock(&g_aaudio_mu);
     }
 
     return rc;
+}
+
+static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames, int64_t timeoutNanos) {
+    int32_t fmt = 0;
+    int32_t ch = 0;
+    bool tracked = false;
+
+    if (buffer && numFrames > 0 && __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED) > 100) {
+        pthread_mutex_lock(&g_aaudio_mu);
+        StreamState *st = find_stream_locked(s);
+        if (st) {
+            tracked = true;
+            fmt = st->format;
+            ch = st->channels;
+        }
+        pthread_mutex_unlock(&g_aaudio_mu);
+    }
+
+    if (tracked && ch > 0 && (fmt == AAUDIO_FORMAT_PCM_I16 || fmt == AAUDIO_FORMAT_PCM_FLOAT)) {
+        size_t sample_sz = (fmt == AAUDIO_FORMAT_PCM_I16) ? sizeof(int16_t) : sizeof(float);
+        size_t bytes = (size_t)numFrames * (size_t)ch * sample_sz;
+        static __thread uint8_t scratch[32768];
+        if (bytes > 0 && bytes <= sizeof(scratch)) {
+            memcpy(scratch, buffer, bytes);
+            apply_pcm_gain(scratch, numFrames, fmt, ch);
+            return orig_streamWrite(s, scratch, numFrames, timeoutNanos);
+        }
+    }
+
+    return orig_streamWrite(s, buffer, numFrames, timeoutNanos);
 }
 
 static int32_t detour_deleteBuilder(void *b) {
@@ -431,10 +598,13 @@ static int32_t detour_getPerformanceMode(void *s) {
 }
 
 static int32_t detour_closeStream(void *s) {
+    /* Close the AAudio stream FIRST so its callback thread stops before freeing the slot */
+    int32_t rc = orig_closeStream(s);
     pthread_mutex_lock(&g_aaudio_mu);
-    remove_stream_locked(s);
+    CallbackSlot *slot = remove_stream_locked(s);
+    if (slot) slot->active = false;
     pthread_mutex_unlock(&g_aaudio_mu);
-    return orig_closeStream(s);
+    return rc;
 }
 
 /* ---- Binder (IAudioService) hook: blocks HFP/SCO & audio-focus ducking ---- */
@@ -461,7 +631,6 @@ static int find_audio_service_token_end(const uint8_t *buf, size_t len) {
     size_t max_scan = len < 96 ? len - 54 : 42;
     for (size_t i = 0; i <= max_scan; i += 4) {
         if (memcmp(buf + i, kAudioServiceUtf16, 54) == 0) {
-            /* 54 bytes + 2-byte NUL = 56 bytes (already 4-byte aligned) */
             size_t end = i + 56;
             return (end <= len) ? (int)end : -1;
         }
@@ -597,6 +766,33 @@ static bool hook_sym(void *target, void *detour, void **orig) {
     return g_api.hook(g_api.context, target, detour, orig) == 0;
 }
 
+/* ---- Sunbird JS -> native call export: live volume boost ---- */
+__attribute__((visibility("default")))
+void sunbird_set_gain(const uint8_t *arg, size_t len, SunbirdReplyFn reply, void *slot) {
+    if (!arg || len == 0) return;
+    char buf[16];
+    size_t n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+    memcpy(buf, arg, n);
+    buf[n] = '\0';
+
+    int pct = 0;
+    if (sscanf(buf, "%d", &pct) == 1) {
+        if (pct < 100) pct = 100;
+        if (pct > 400) pct = 400;
+        __atomic_store_n(&g_gain_pct, pct, __ATOMIC_RELAXED);
+
+        char msg[64];
+        snprintf(msg, sizeof(msg), "[HFPFix] Call volume boost set to %d%%", pct);
+        sb_log(2, msg);
+
+        if (reply) {
+            char out[16];
+            int olen = snprintf(out, sizeof(out), "%d", pct);
+            if (olen > 0) reply(slot, (const uint8_t *)out, (size_t)olen);
+        }
+    }
+}
+
 /* ---- Sunbird entrypoints ---- */
 __attribute__((visibility("default")))
 int32_t sunbird_native_init(const SunbirdApi *api) {
@@ -614,20 +810,24 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setPerformanceMode"), (void *)detour_setPerformanceMode, (void **)&orig_setPerformanceMode);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setSharingMode"), (void *)detour_setSharingMode, (void **)&orig_setSharingMode);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setDeviceId"), (void *)detour_setDeviceId, (void **)&orig_setDeviceId);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setDataCallback"), (void *)detour_setDataCallback, (void **)&orig_setDataCallback);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_openStream"), (void *)detour_openStream, (void **)&orig_openStream);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_delete"), (void *)detour_deleteBuilder, (void **)&orig_deleteBuilder);
         hooked += hook_sym(dlsym(aaudio, "AAudioStream_getUsage"), (void *)detour_getUsage, (void **)&orig_getUsage);
         hooked += hook_sym(dlsym(aaudio, "AAudioStream_getPerformanceMode"), (void *)detour_getPerformanceMode, (void **)&orig_getPerformanceMode);
         hooked += hook_sym(dlsym(aaudio, "AAudioStream_close"), (void *)detour_closeStream, (void **)&orig_closeStream);
+        hooked += hook_sym(dlsym(aaudio, "AAudioStream_write"), (void *)detour_streamWrite, (void **)&orig_streamWrite);
 
         fn_setBufferSizeInFrames = dlsym(aaudio, "AAudioStream_setBufferSizeInFrames");
         fn_getBufferSizeInFrames = dlsym(aaudio, "AAudioStream_getBufferSizeInFrames");
         fn_getBufferCapacityInFrames = dlsym(aaudio, "AAudioStream_getBufferCapacityInFrames");
         fn_getFramesPerBurst = dlsym(aaudio, "AAudioStream_getFramesPerBurst");
         fn_getSampleRate = dlsym(aaudio, "AAudioStream_getSampleRate");
+        fn_getFormat = dlsym(aaudio, "AAudioStream_getFormat");
+        fn_getChannelCount = dlsym(aaudio, "AAudioStream_getChannelCount");
 
         char buf[96];
-        snprintf(buf, sizeof(buf), "[HFPFix] libaaudio.so hooks active (%d/11)", hooked);
+        snprintf(buf, sizeof(buf), "[HFPFix] libaaudio.so hooks active (%d/13)", hooked);
         sb_log(2, buf);
     } else {
         sb_log(0, "[HFPFix] Failed to open libaaudio.so");
