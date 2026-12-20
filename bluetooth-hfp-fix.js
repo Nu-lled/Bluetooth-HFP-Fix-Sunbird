@@ -1,13 +1,13 @@
 // @name Bluetooth HFP Fix
 // @description Keeps Bluetooth headphones in A2DP stereo during Discord voice calls with independent call volume
-// @version 2.0.0
+// @version 1.0.7
 // @author Nu-lled
 // @platform android-arm64
 // @permissions native
 
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
-const SO_SHA256 = "__SHA256_PLACEHOLDER__";
+const SO_SHA256 = "5485f9df8d57f55a8ac60c30b0eab0ff8182cec649b4fadb546793a39334e0da";
 
 let loadedLibId = null;
 
