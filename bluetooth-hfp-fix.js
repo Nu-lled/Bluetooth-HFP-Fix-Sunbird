@@ -1,6 +1,6 @@
 // @name Bluetooth HFP Fix
 // @description Keeps Bluetooth headphones in A2DP stereo during Discord voice calls
-// @version 1.0.4
+// @version 1.0.3
 // @author Nu-lled
 // @platform android-arm64
 // @permissions native
@@ -8,24 +8,34 @@
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
 const SO_SHA256 =
-  "1c8d12f41c21d55f518030d0715e09a44de84e155781afd32e1dd0bc096c29c7";
+  "__SHA256_PLACEHOLDER__";
 
 let loadedLibId = null;
 
-function applyGain(value) {
+function callNative(fn, arg) {
   if (loadedLibId !== null && phoenix.native && typeof phoenix.native.call === "function") {
     try {
-      phoenix.native.call(loadedLibId, "sunbird_set_gain", String(value));
+      phoenix.native.call(loadedLibId, fn, String(arg));
     } catch (err) {
-      phoenix.log.warn(`[BluetoothHFPFix] Failed to update gain: ${err?.message ?? err}`);
+      phoenix.log.warn(`[BluetoothHFPFix] ${fn} failed: ${err?.message ?? err}`);
     }
   }
 }
 
 const settings = phoenix.settings.define({
+  syncCallVolume: {
+    title: "Separate Call Volume (Sync Call Slider)",
+    description:
+      "Links Discord voice to Android's Call slider and compensates Media slider changes",
+    type: "switch",
+    default: true,
+    onChange(value) {
+      callNative("sunbird_set_sync", value ? "1" : "0");
+    },
+  },
   gain: {
     title: "Call Volume Boost",
-    description: "Boosts Discord call audio to match A2DP media volume (updates live)",
+    description: "Base gain applied to Discord call audio (updates live)",
     type: "select",
     default: "200",
     options: [
@@ -37,7 +47,7 @@ const settings = phoenix.settings.define({
       { value: "400", label: "400% (+12 dB)" },
     ],
     onChange(value) {
-      applyGain(value);
+      callNative("sunbird_set_gain", value);
     },
   },
 });
@@ -52,9 +62,10 @@ const settings = phoenix.settings.define({
 
   try {
     loadedLibId = await phoenix.native.load(SO_URL, SO_SHA256);
-    applyGain(settings.gain || "200");
+    callNative("sunbird_set_sync", settings.syncCallVolume ? "1" : "0");
+    callNative("sunbird_set_gain", settings.gain || "200");
     phoenix.log.info(
-      `[BluetoothHFPFix] Native A2DP audio fix loaded (library id ${loadedLibId}, boost ${settings.gain || "200"}%)`
+      `[BluetoothHFPFix] Native A2DP audio fix loaded (library id ${loadedLibId}, sync=${settings.syncCallVolume}, boost=${settings.gain || "200"}%)`
     );
   } catch (err) {
     phoenix.log.error(
