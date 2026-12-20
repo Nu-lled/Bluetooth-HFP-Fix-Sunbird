@@ -8,7 +8,39 @@
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
 const SO_SHA256 =
-  "ccf71fb6d47ac891d18fe7774d01c081a2a6bbb94a0b209446e923f558970726";
+  "__SHA256_PLACEHOLDER__";
+
+let loadedLibId = null;
+
+function applyGain(value) {
+  if (loadedLibId !== null && phoenix.native && typeof phoenix.native.call === "function") {
+    try {
+      phoenix.native.call(loadedLibId, "sunbird_set_gain", String(value));
+    } catch (err) {
+      phoenix.log.warn(`[BluetoothHFPFix] Failed to update gain: ${err?.message ?? err}`);
+    }
+  }
+}
+
+const settings = phoenix.settings.define({
+  gain: {
+    title: "Call Volume Boost",
+    description: "Boosts Discord call audio to match A2DP media volume (updates live)",
+    type: "select",
+    default: "200",
+    options: [
+      { value: "100", label: "100% (No boost)" },
+      { value: "150", label: "150% (+3.5 dB)" },
+      { value: "200", label: "200% (+6 dB)" },
+      { value: "250", label: "250% (+8 dB)" },
+      { value: "300", label: "300% (+9.5 dB)" },
+      { value: "400", label: "400% (+12 dB)" },
+    ],
+    onChange(value) {
+      applyGain(value);
+    },
+  },
+});
 
 (async () => {
   if (!phoenix.native || typeof phoenix.native.load !== "function") {
@@ -19,9 +51,10 @@ const SO_SHA256 =
   }
 
   try {
-    const libId = await phoenix.native.load(SO_URL, SO_SHA256);
+    loadedLibId = await phoenix.native.load(SO_URL, SO_SHA256);
+    applyGain(settings.gain || "200");
     phoenix.log.info(
-      `[BluetoothHFPFix] Native A2DP audio fix loaded (library id ${libId})`
+      `[BluetoothHFPFix] Native A2DP audio fix loaded (library id ${loadedLibId}, boost ${settings.gain || "200"}%)`
     );
   } catch (err) {
     phoenix.log.error(
