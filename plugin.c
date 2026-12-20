@@ -174,10 +174,14 @@ static void *find_loaded_symbol(const char *lib_name, const char *sym_name, bool
 
 /* ---- AAudio constants & state ---- */
 #define AAUDIO_DIRECTION_OUTPUT 0
+#define AAUDIO_USAGE_MEDIA 1
 #define AAUDIO_USAGE_VOICE_COMMUNICATION 2
 #define AAUDIO_USAGE_GAME 14
 #define AAUDIO_SHARING_MODE_SHARED 1
 #define AAUDIO_PERFORMANCE_MODE_LOW_LATENCY 12
+#define AAUDIO_INPUT_PRESET_GENERIC 1
+#define AAUDIO_INPUT_PRESET_VOICE_RECOGNITION 6
+#define AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION 7
 
 #define MAX_TRACKED 64
 
@@ -292,6 +296,11 @@ static void detour_setInputPreset(void *b, int32_t preset) {
     BuilderState *st = get_builder_locked(b);
     if (st) st->is_input = true;
     pthread_mutex_unlock(&g_aaudio_mu);
+
+    if (preset == AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION) {
+        preset = AAUDIO_INPUT_PRESET_GENERIC;
+        sb_log(2, "[HFPFix] AAudio INPUT preset VOICE_COMMUNICATION -> GENERIC");
+    }
     orig_setInputPreset(b, preset);
 }
 
@@ -428,12 +437,13 @@ static int32_t detour_closeStream(void *s) {
     return orig_closeStream(s);
 }
 
-/* ---- Binder (IAudioService) hook: blocks HFP/SCO without LSPlant/ART ---- */
+/* ---- Binder (IAudioService) hook: blocks HFP/SCO & audio-focus ducking ---- */
 static volatile int32_t g_tx_setMode = -1;
 static volatile int32_t g_tx_setCommunicationDevice = -1;
 static volatile int32_t g_tx_startBluetoothSco = -1;
 static volatile int32_t g_tx_setBluetoothScoOn = -1;
 static volatile int32_t g_tx_setSpeakerphoneOn = -1;
+static volatile int32_t g_tx_requestAudioFocus = -1;
 
 static const uint8_t *(*fn_parcel_data)(const void *) = NULL;
 static size_t (*fn_parcel_dataSize)(const void *) = NULL;
@@ -466,7 +476,8 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
                       (c == g_tx_setCommunicationDevice) ||
                       (c == g_tx_startBluetoothSco) ||
                       (c == g_tx_setBluetoothScoOn) ||
-                      (c == g_tx_setSpeakerphoneOn));
+                      (c == g_tx_setSpeakerphoneOn) ||
+                      (c == g_tx_requestAudioFocus));
 
     if (is_target && data && fn_parcel_data && fn_parcel_dataSize) {
         const uint8_t *raw = fn_parcel_data(data);
@@ -501,6 +512,13 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
                     sb_log(2, "[HFPFix] Blocked IAudioService SCO/speakerphone switch");
                     return 0;
                 }
+            } else if (c == g_tx_requestAudioFocus) {
+                if (reply && fn_parcel_writeInt32) {
+                    fn_parcel_writeInt32(reply, 0); /* no exception */
+                    fn_parcel_writeInt32(reply, 1); /* AUDIOFOCUS_REQUEST_GRANTED */
+                }
+                sb_log(2, "[HFPFix] Blocked IAudioService.requestAudioFocus");
+                return 0;
             }
         }
     }
@@ -557,13 +575,14 @@ static void *resolve_binder_codes_thread(void *arg) {
         g_tx_startBluetoothSco = read_static_int(env, stub, "TRANSACTION_startBluetoothSco");
         g_tx_setBluetoothScoOn = read_static_int(env, stub, "TRANSACTION_setBluetoothScoOn");
         g_tx_setSpeakerphoneOn = read_static_int(env, stub, "TRANSACTION_setSpeakerphoneOn");
+        g_tx_requestAudioFocus = read_static_int(env, stub, "TRANSACTION_requestAudioFocus");
         (*env)->DeleteLocalRef(env, stub);
 
-        char buf[160];
+        char buf[200];
         snprintf(buf, sizeof(buf),
-                 "[HFPFix] Binder codes: setMode=%d setCommDev=%d startSco=%d setSco=%d setSpk=%d",
+                 "[HFPFix] Binder codes: setMode=%d setCommDev=%d startSco=%d setSco=%d setSpk=%d reqFocus=%d",
                  g_tx_setMode, g_tx_setCommunicationDevice, g_tx_startBluetoothSco,
-                 g_tx_setBluetoothScoOn, g_tx_setSpeakerphoneOn);
+                 g_tx_setBluetoothScoOn, g_tx_setSpeakerphoneOn, g_tx_requestAudioFocus);
         sb_log(2, buf);
     } else {
         sb_log(1, "[HFPFix] Could not find android.media.IAudioService$Stub");
