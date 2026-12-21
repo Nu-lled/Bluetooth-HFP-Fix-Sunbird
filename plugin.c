@@ -1,9 +1,11 @@
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -13,6 +15,11 @@
 #ifndef DT_GNU_HASH
 #define DT_GNU_HASH 0x6ffffef5
 #endif
+
+/* Binder flat_binder_object header types (Android frameworks/native/libs/binder) */
+#define BINDER_TYPE_BINDER 0x73622a85u
+#define BINDER_TYPE_HANDLE 0x73682a85u
+#define FLAT_BINDER_OBJ_SIZE 24u /* arm64 sizeof(flat_binder_object) */
 
 /* ---- Sunbird Native ABI v1 (crates/runtime/src/native.rs) ---- */
 typedef struct {
@@ -26,33 +33,55 @@ typedef struct {
 typedef void (*SunbirdReplyFn)(void *slot, const uint8_t *bytes, size_t len);
 
 static SunbirdApi g_api;
-static volatile bool g_api_valid = false;
+static int32_t g_api_valid = 0;      /* Atomic release/acquire guard for g_api & active hooks */
+static uint32_t g_plugin_gen = 0;    /* Atomic generation incremented on each init */
 
 /* ---- Live settings (lock-free atomics read by audio & binder threads) ---- */
-static int32_t g_route_mode = 0;             /* 0=A2DP Game, 1=A2DP Media, 2=Voice Stream (Valenced) */
-static int32_t g_sync_call_vol = 1;          /* 1=sync Call slider + compensate Media slider (A2DP) */
-static int32_t g_comp_span_db = 36;          /* AVRCP fallback curve span: 24..48 dB */
+static int32_t g_route_mode = 0;             /* 0=A2DP Game (Low Latency), 1=A2DP Media (Normal) */
+static int32_t g_sync_call_vol = 1;          /* 1=sync Call slider + compensate Media slider */
+static int32_t g_comp_span_db = 36;          /* 0=Auto (system dB + fallback), 18..48=explicit AVRCP dB */
 static int32_t g_gain_pct = 200;             /* Base boost: 100..400% */
 static int32_t g_anti_ducking = 1;           /* 1=block IAudioService.requestAudioFocus */
 static int32_t g_auto_level = 0;             /* 1=gentle voice AGC */
 static int32_t g_mic_preset = 1;             /* 1=GENERIC, 6=VOICE_RECOGNITION, 0=Default */
+static int32_t g_bt_only = 0;                /* 1=bypass hooks when no Bluetooth A2DP/BLE audio is active */
 
 static int32_t g_effective_gain_x1000 = 2000;/* Computed linear gain * 1000 (0..24000) */
 static int32_t g_active_out_streams = 0;
-static int32_t g_vol_thread_started = 0;
+static int32_t g_bt_connected = 1;           /* Cached BT A2DP/BLE state (default 1 until first poll) */
 
 /* Live telemetry for "Check Live Audio Status" */
 static int32_t g_stat_call_vol = -1;
 static int32_t g_stat_call_max = 0;
 static int32_t g_stat_media_vol = -1;
 static int32_t g_stat_media_max = 0;
-static int32_t g_stat_avrcp_fallback = 0;
+static int32_t g_stat_avrcp_mode = 0;        /* 0=System dB, 1=AVRCP explicit/fallback */
 static int32_t g_stat_active_mode = 0;
 
+/* Worker thread lifecycle synchronization */
+static pthread_mutex_t g_worker_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_worker_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_worker_tid;
+static bool g_worker_joinable = false;
+static bool g_worker_stop = false;
+static bool g_worker_wake = false;
+
 static void sb_log(uint32_t level, const char *msg) {
-    if (g_api_valid && g_api.log && msg) {
+    if (__atomic_load_n(&g_api_valid, __ATOMIC_ACQUIRE) && g_api.log && msg) {
         g_api.log(g_api.context, level, (const uint8_t *)msg, strlen(msg));
     }
+}
+
+static inline bool hooks_active_for_bt(void) {
+    if (__atomic_load_n(&g_bt_only, __ATOMIC_RELAXED) == 0) return true;
+    return __atomic_load_n(&g_bt_connected, __ATOMIC_RELAXED) != 0;
+}
+
+static void worker_wake_now(void) {
+    pthread_mutex_lock(&g_worker_mu);
+    g_worker_wake = true;
+    pthread_cond_signal(&g_worker_cv);
+    pthread_mutex_unlock(&g_worker_mu);
 }
 
 /* ---- Namespace-free ELF symbol lookup via dl_iterate_phdr ---- */
@@ -152,7 +181,7 @@ static int elf_lookup_cb(struct dl_phdr_info *info, size_t size, void *data) {
                     uint32_t ch = chain[idx - symoffset];
                     if (((ch ^ h) & ~1u) == 0) {
                         const ElfW(Sym) *s = &symtab[idx];
-                        if (s->st_shndx != SHN_UNDEF &&
+                        if (s->st_shndx != SHN_UNDEF && s->st_value != 0 &&
                             strcmp(strtab + s->st_name, ctx->sym_name) == 0) {
                             ctx->result = (void *)(bias + s->st_value);
                             return 1;
@@ -177,7 +206,7 @@ static int elf_lookup_cb(struct dl_phdr_info *info, size_t size, void *data) {
                  idx != 0 && idx < nchain;
                  idx = chains[idx]) {
                 const ElfW(Sym) *s = &symtab[idx];
-                if (s->st_shndx != SHN_UNDEF &&
+                if (s->st_shndx != SHN_UNDEF && s->st_value != 0 &&
                     strcmp(strtab + s->st_name, ctx->sym_name) == 0) {
                     ctx->result = (void *)(bias + s->st_value);
                     return 1;
@@ -208,9 +237,10 @@ static inline float abs_f(float x) {
 }
 
 static float db_to_linear(float db) {
+    if (!is_finite_f(db)) return 1.0f;
     if (db <= -90.0f) return 0.0f;
     if (db > 36.0f) db = 36.0f;
-    float x = db * 0.1660964047f; /* db / (20 * log10(2)) = log2(10^(db/20)) */
+    float x = db * 0.1660964047f; /* db / (20 * log10(2)) */
     int n = (int)x;
     if (x < (float)n) n--;
     float f = x - (float)n;
@@ -225,8 +255,12 @@ static float db_to_linear(float db) {
     return pow2_f * scale;
 }
 
-/* Smooth soft-clipper: linear up to 0.85, asymptotic saturation toward +/-1.0 */
+/* Smooth soft-clipper: finite-safe, linear up to 0.85, asymptotic saturation toward +/-1.0 */
 static inline float soft_clip(float x) {
+    if (!is_finite_f(x)) {
+        if (x != x) return 0.0f; /* NaN */
+        return x > 0.0f ? 1.0f : -1.0f;
+    }
     if (x > 0.85f) {
         float t = x - 0.85f;
         return 0.85f + (0.15f * t) / (0.15f + t);
@@ -257,11 +291,12 @@ typedef int32_t (*AAudioDataCallbackFn)(void *stream, void *userData, void *audi
 
 typedef struct {
     bool active;
+    bool orphaned;
+    uint32_t gen;
     AAudioDataCallbackFn user_cb;
     void *user_data;
     int32_t format;
     int32_t channels;
-    int32_t route_mode;
     float current_gain;
     float agc_env;
     float agc_gain;
@@ -274,7 +309,6 @@ typedef struct {
     int32_t usage;
     int32_t device_id;
     int32_t perf_mode;
-    int32_t sharing_mode;
     AAudioDataCallbackFn user_cb;
     void *user_data;
 } BuilderState;
@@ -285,7 +319,6 @@ typedef struct {
     int32_t orig_perf;
     int32_t format;
     int32_t channels;
-    int32_t route_mode;
     float current_gain;
     float agc_env;
     float agc_gain;
@@ -298,12 +331,11 @@ static StreamState g_streams[MAX_TRACKED];
 static CallbackSlot g_cb_slots[MAX_TRACKED];
 static __thread int g_in_internal = 0;
 
-/* Original AAudio function pointers */
+/* Hooked AAudio originals (12 hooks) */
 static void (*orig_setDirection)(void *, int32_t) = NULL;
 static void (*orig_setInputPreset)(void *, int32_t) = NULL;
 static void (*orig_setUsage)(void *, int32_t) = NULL;
 static void (*orig_setPerformanceMode)(void *, int32_t) = NULL;
-static void (*orig_setSharingMode)(void *, int32_t) = NULL;
 static void (*orig_setDeviceId)(void *, int32_t) = NULL;
 static void (*orig_setDataCallback)(void *, AAudioDataCallbackFn, void *) = NULL;
 static int32_t (*orig_openStream)(void *, void **) = NULL;
@@ -313,19 +345,19 @@ static int32_t (*orig_getPerformanceMode)(void *) = NULL;
 static int32_t (*orig_closeStream)(void *) = NULL;
 static int32_t (*orig_streamWrite)(void *, const void *, int32_t, int64_t) = NULL;
 
+/* Plain dlsym AAudio helpers (no inline hook needed) */
+static void (*fn_setSharingMode)(void *, int32_t) = NULL;
 static int32_t (*fn_setBufferSizeInFrames)(void *, int32_t) = NULL;
-static int32_t (*fn_getBufferSizeInFrames)(void *) = NULL;
 static int32_t (*fn_getBufferCapacityInFrames)(void *) = NULL;
 static int32_t (*fn_getFramesPerBurst)(void *) = NULL;
 static int32_t (*fn_getSampleRate)(void *) = NULL;
 static int32_t (*fn_getFormat)(void *) = NULL;
 static int32_t (*fn_getChannelCount)(void *) = NULL;
 
-static float read_target_gain(int32_t stream_route_mode) {
-    if (!g_api_valid) return 1.0f;
+static float read_target_gain(void) {
+    if (!__atomic_load_n(&g_api_valid, __ATOMIC_ACQUIRE)) return 1.0f;
 
-    /* Voice Stream mode already lives on STREAM_VOICE_CALL: apply base boost only */
-    if (stream_route_mode != 2 && __atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED)) {
         int32_t g1000 = __atomic_load_n(&g_effective_gain_x1000, __ATOMIC_RELAXED);
         if (g1000 < 0) g1000 = 0;
         if (g1000 > 24000) g1000 = 24000;
@@ -339,14 +371,15 @@ static float read_target_gain(int32_t stream_route_mode) {
 }
 
 static void apply_pcm_gain(void *audioData, int32_t numFrames, int32_t format,
-                           int32_t channels, int32_t stream_route_mode,
-                           float *current_gain, float *agc_env, float *agc_gain) {
+                           int32_t channels, float *current_gain,
+                           float *agc_env, float *agc_gain) {
     if (!audioData || numFrames <= 0 || channels <= 0) return;
+    if (!__atomic_load_n(&g_api_valid, __ATOMIC_ACQUIRE)) return;
 
     int64_t total64 = (int64_t)numFrames * (int64_t)channels;
     if (total64 <= 0 || total64 > (1 << 20)) return;
 
-    float base_target = read_target_gain(stream_route_mode);
+    float base_target = read_target_gain();
     float agc_mult = 1.0f;
 
     /* Optional gentle Voice Auto-Leveler (AGC) */
@@ -361,12 +394,12 @@ static void apply_pcm_gain(void *audioData, int32_t numFrames, int32_t format,
         } else if (format == AAUDIO_FORMAT_PCM_FLOAT) {
             const float *s = (const float *)audioData;
             for (int64_t i = 0; i < total64; i++) {
-                float v = abs_f(s[i]);
+                float v = is_finite_f(s[i]) ? abs_f(s[i]) : 1.0f;
                 if (v > peak) peak = v;
             }
         }
 
-        /* Only adapt while someone is actually speaking (> -36 dBFS) so silence stays quiet */
+        /* Adapt only during active speech (> -36 dBFS) so silence stays quiet */
         if (peak > 0.015f) {
             float env = *agc_env;
             if (env <= 0.001f) env = peak;
@@ -385,8 +418,9 @@ static void apply_pcm_gain(void *audioData, int32_t numFrames, int32_t format,
         } else {
             agc_mult = (*agc_gain > 0.01f) ? *agc_gain : 1.0f;
         }
-    } else if (agc_gain) {
-        *agc_gain = 1.0f;
+    } else {
+        if (agc_gain) *agc_gain = 1.0f;
+        if (agc_env) *agc_env = 0.0f;
     }
 
     float target = base_target * agc_mult;
@@ -448,31 +482,38 @@ static int32_t detour_audio_data_callback(void *stream, void *userData, void *au
     if (!slot || !slot->user_cb) return 1; /* AAUDIO_CALLBACK_RESULT_STOP */
 
     int32_t rc = slot->user_cb(stream, slot->user_data, audioData, numFrames);
-    if (rc == 0 && audioData && numFrames > 0) {
-        int32_t fmt = slot->format;
-        int32_t ch = slot->channels;
-        if (fmt == 0 && fn_getFormat) {
-            fmt = fn_getFormat(stream);
-            slot->format = fmt;
-        }
-        if (ch <= 0 && fn_getChannelCount) {
-            ch = fn_getChannelCount(stream);
-            slot->channels = ch;
-        }
-        apply_pcm_gain(audioData, numFrames, fmt, ch, slot->route_mode,
-                       &slot->current_gain, &slot->agc_env, &slot->agc_gain);
+    if (rc != 0 || !audioData || numFrames <= 0) return rc;
+
+    /* Transparent passthrough when plugin is disabled/unloaded or stream predates a reload */
+    if (!__atomic_load_n(&g_api_valid, __ATOMIC_ACQUIRE)) return rc;
+    if (slot->gen != __atomic_load_n(&g_plugin_gen, __ATOMIC_RELAXED)) return rc;
+
+    int32_t fmt = __atomic_load_n(&slot->format, __ATOMIC_RELAXED);
+    int32_t ch = __atomic_load_n(&slot->channels, __ATOMIC_RELAXED);
+    if (fmt == 0 && fn_getFormat) {
+        fmt = fn_getFormat(stream);
+        __atomic_store_n(&slot->format, fmt, __ATOMIC_RELAXED);
     }
+    if (ch <= 0 && fn_getChannelCount) {
+        ch = fn_getChannelCount(stream);
+        __atomic_store_n(&slot->channels, ch, __ATOMIC_RELAXED);
+    }
+
+    apply_pcm_gain(audioData, numFrames, fmt, ch,
+                   &slot->current_gain, &slot->agc_env, &slot->agc_gain);
     return rc;
 }
 
-static CallbackSlot *alloc_cb_slot_locked(AAudioDataCallbackFn cb, void *user_data, int32_t route_mode) {
+static CallbackSlot *alloc_cb_slot_locked(AAudioDataCallbackFn cb, void *user_data) {
+    uint32_t gen = __atomic_load_n(&g_plugin_gen, __ATOMIC_RELAXED);
+    /* Prefer completely unused slots so orphaned pre-unload callbacks stay untouched */
     for (int i = 0; i < MAX_TRACKED; i++) {
-        if (!g_cb_slots[i].active) {
+        if (!g_cb_slots[i].active && !g_cb_slots[i].orphaned) {
             memset(&g_cb_slots[i], 0, sizeof(CallbackSlot));
             g_cb_slots[i].active = true;
+            g_cb_slots[i].gen = gen;
             g_cb_slots[i].user_cb = cb;
             g_cb_slots[i].user_data = user_data;
-            g_cb_slots[i].route_mode = route_mode;
             g_cb_slots[i].current_gain = -1.0f;
             g_cb_slots[i].agc_gain = 1.0f;
             return &g_cb_slots[i];
@@ -493,7 +534,6 @@ static BuilderState *get_builder_locked(void *b) {
         st->builder = b;
         st->direction = AAUDIO_DIRECTION_OUTPUT;
         st->perf_mode = AAUDIO_PERFORMANCE_MODE_NONE;
-        st->sharing_mode = AAUDIO_SHARING_MODE_SHARED;
         return st;
     }
     return NULL;
@@ -509,8 +549,7 @@ static void remove_builder_locked(void *b) {
 }
 
 static void track_stream_locked(void *s, int32_t orig_usage, int32_t orig_perf,
-                                int32_t format, int32_t channels, int32_t route_mode,
-                                CallbackSlot *cb_slot) {
+                                int32_t format, int32_t channels, CallbackSlot *cb_slot) {
     for (int i = 0; i < MAX_TRACKED; i++) {
         if (g_streams[i].stream == NULL || g_streams[i].stream == s) {
             bool is_new = (g_streams[i].stream == NULL);
@@ -519,7 +558,6 @@ static void track_stream_locked(void *s, int32_t orig_usage, int32_t orig_perf,
             g_streams[i].orig_perf = orig_perf;
             g_streams[i].format = format;
             g_streams[i].channels = channels;
-            g_streams[i].route_mode = route_mode;
             g_streams[i].current_gain = -1.0f;
             g_streams[i].agc_env = 0.0f;
             g_streams[i].agc_gain = 1.0f;
@@ -557,7 +595,7 @@ static void detour_setDirection(void *b, int32_t dir) {
     BuilderState *st = get_builder_locked(b);
     if (st) {
         st->direction = dir;
-        if (dir != AAUDIO_DIRECTION_OUTPUT) st->is_input = true;
+        st->is_input = (dir != AAUDIO_DIRECTION_OUTPUT);
     }
     pthread_mutex_unlock(&g_aaudio_mu);
     orig_setDirection(b, dir);
@@ -569,12 +607,14 @@ static void detour_setInputPreset(void *b, int32_t preset) {
     if (st) st->is_input = true;
     pthread_mutex_unlock(&g_aaudio_mu);
 
-    int32_t target = __atomic_load_n(&g_mic_preset, __ATOMIC_RELAXED);
-    if (preset == AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION && target != 0) {
-        preset = target;
-        char msg[80];
-        snprintf(msg, sizeof(msg), "[HFPFix] AAudio INPUT preset VOICE_COMMUNICATION -> %d", preset);
-        sb_log(2, msg);
+    if (hooks_active_for_bt()) {
+        int32_t target = __atomic_load_n(&g_mic_preset, __ATOMIC_RELAXED);
+        if (preset == AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION && target != 0) {
+            preset = target;
+            char msg[80];
+            snprintf(msg, sizeof(msg), "[HFPFix] AAudio INPUT preset VOICE_COMMUNICATION -> %d", preset);
+            sb_log(2, msg);
+        }
     }
     orig_setInputPreset(b, preset);
 }
@@ -597,16 +637,6 @@ static void detour_setPerformanceMode(void *b, int32_t mode) {
         pthread_mutex_unlock(&g_aaudio_mu);
     }
     orig_setPerformanceMode(b, mode);
-}
-
-static void detour_setSharingMode(void *b, int32_t mode) {
-    if (!g_in_internal) {
-        pthread_mutex_lock(&g_aaudio_mu);
-        BuilderState *st = get_builder_locked(b);
-        if (st) st->sharing_mode = mode;
-        pthread_mutex_unlock(&g_aaudio_mu);
-    }
-    orig_setSharingMode(b, mode);
 }
 
 static void detour_setDeviceId(void *b, int32_t dev) {
@@ -640,35 +670,34 @@ static int32_t detour_openStream(void *b, void **stream_out) {
     int32_t mode = __atomic_load_n(&g_route_mode, __ATOMIC_RELAXED);
     CallbackSlot *cb_slot = NULL;
 
-    pthread_mutex_lock(&g_aaudio_mu);
-    BuilderState *st = get_builder_locked(b);
-    if (st && st->direction == AAUDIO_DIRECTION_OUTPUT && !st->is_input &&
-        st->usage == AAUDIO_USAGE_VOICE_COMMUNICATION) {
-        orig_usage = st->usage;
-        orig_perf = st->perf_mode;
-        orig_dev = st->device_id;
-        tracked = true;
-        if (st->user_cb && orig_setDataCallback) {
-            cb_slot = alloc_cb_slot_locked(st->user_cb, st->user_data, mode);
+    if (hooks_active_for_bt()) {
+        pthread_mutex_lock(&g_aaudio_mu);
+        BuilderState *st = get_builder_locked(b);
+        if (st && st->direction == AAUDIO_DIRECTION_OUTPUT && !st->is_input &&
+            st->usage == AAUDIO_USAGE_VOICE_COMMUNICATION) {
+            orig_usage = st->usage;
+            orig_perf = st->perf_mode;
+            orig_dev = st->device_id;
+            tracked = true;
+            if (st->user_cb && orig_setDataCallback) {
+                cb_slot = alloc_cb_slot_locked(st->user_cb, st->user_data);
+            }
         }
+        pthread_mutex_unlock(&g_aaudio_mu);
     }
-    pthread_mutex_unlock(&g_aaudio_mu);
 
     if (tracked) {
         g_in_internal = 1;
-        if (mode == 0) {
-            /* A2DP Stereo (Low Latency) */
-            if (orig_setUsage) orig_setUsage(b, AAUDIO_USAGE_GAME);
-            if (orig_setPerformanceMode) orig_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            if (orig_setSharingMode) orig_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-        } else if (mode == 1) {
+        if (mode == 1) {
             /* A2DP Stereo (Normal Media fallback) */
             if (orig_setUsage) orig_setUsage(b, AAUDIO_USAGE_MEDIA);
             if (orig_setPerformanceMode) orig_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
-            if (orig_setSharingMode) orig_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+        } else {
+            /* A2DP Stereo (Low Latency, default) */
+            if (orig_setUsage) orig_setUsage(b, AAUDIO_USAGE_GAME);
+            if (orig_setPerformanceMode) orig_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
         }
-        /* mode == 2 (Voice Stream / Valenced): keep USAGE_VOICE_COMMUNICATION */
-
+        if (fn_setSharingMode) fn_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         if (orig_setDeviceId && orig_dev != 0) orig_setDeviceId(b, 0);
         if (cb_slot && orig_setDataCallback) {
             orig_setDataCallback(b, detour_audio_data_callback, cb_slot);
@@ -683,17 +712,24 @@ static int32_t detour_openStream(void *b, void **stream_out) {
         int32_t fmt = fn_getFormat ? fn_getFormat(s) : 0;
         int32_t ch = fn_getChannelCount ? fn_getChannelCount(s) : 0;
         if (cb_slot) {
-            cb_slot->format = fmt;
-            cb_slot->channels = ch;
+            __atomic_store_n(&cb_slot->format, fmt, __ATOMIC_RELAXED);
+            __atomic_store_n(&cb_slot->channels, ch, __ATOMIC_RELAXED);
         }
 
+        /* Reset latched gain to safe baseline and wake JNI worker immediately */
+        int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
+        if (pct < 100) pct = 100;
+        if (pct > 400) pct = 400;
+        __atomic_store_n(&g_effective_gain_x1000, pct * 10, __ATOMIC_RELAXED);
         __atomic_store_n(&g_stat_active_mode, mode, __ATOMIC_RELAXED);
 
         pthread_mutex_lock(&g_aaudio_mu);
-        track_stream_locked(s, orig_usage, orig_perf, fmt, ch, mode, cb_slot);
+        track_stream_locked(s, orig_usage, orig_perf, fmt, ch, cb_slot);
         pthread_mutex_unlock(&g_aaudio_mu);
 
-        if (mode != 2 && fn_getFramesPerBurst && fn_getBufferCapacityInFrames && fn_setBufferSizeInFrames) {
+        worker_wake_now();
+
+        if (fn_getFramesPerBurst && fn_getBufferCapacityInFrames && fn_setBufferSizeInFrames) {
             int32_t burst = fn_getFramesPerBurst(s);
             int32_t cap = fn_getBufferCapacityInFrames(s);
             if (burst > 0 && cap > 0) {
@@ -721,7 +757,6 @@ static int32_t detour_openStream(void *b, void **stream_out) {
 static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames, int64_t timeoutNanos) {
     int32_t fmt = 0;
     int32_t ch = 0;
-    int32_t mode = 0;
     float cur_gain = -1.0f;
     float agc_env = 0.0f;
     float agc_gain = 1.0f;
@@ -733,7 +768,6 @@ static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames
         tracked = true;
         fmt = st->format;
         ch = st->channels;
-        mode = st->route_mode;
         cur_gain = st->current_gain;
         agc_env = st->agc_env;
         agc_gain = st->agc_gain;
@@ -743,13 +777,30 @@ static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames
     if (tracked && buffer && numFrames > 0 && ch > 0 &&
         (fmt == AAUDIO_FORMAT_PCM_I16 || fmt == AAUDIO_FORMAT_PCM_FLOAT)) {
         size_t elem_sz = (fmt == AAUDIO_FORMAT_PCM_I16) ? sizeof(int16_t) : sizeof(float);
-        int64_t samples = (int64_t)numFrames * (int64_t)ch;
-        size_t bytes = (samples > 0 && samples <= 65536) ? (size_t)samples * elem_sz : 0;
+        size_t frame_bytes = (size_t)ch * elem_sz;
+        uint8_t scratch[4096];
 
-        static __thread uint8_t scratch[65536 * sizeof(float)];
-        if (bytes > 0 && bytes <= sizeof(scratch)) {
-            memcpy(scratch, buffer, bytes);
-            apply_pcm_gain(scratch, numFrames, fmt, ch, mode, &cur_gain, &agc_env, &agc_gain);
+        if (frame_bytes > 0 && frame_bytes <= sizeof(scratch)) {
+            int32_t max_chunk = (int32_t)(sizeof(scratch) / frame_bytes);
+            const uint8_t *src = (const uint8_t *)buffer;
+            int32_t written_total = 0;
+
+            while (written_total < numFrames) {
+                int32_t chunk = numFrames - written_total;
+                if (chunk > max_chunk) chunk = max_chunk;
+                size_t bytes = (size_t)chunk * frame_bytes;
+                memcpy(scratch, src + (size_t)written_total * frame_bytes, bytes);
+                apply_pcm_gain(scratch, chunk, fmt, ch, &cur_gain, &agc_env, &agc_gain);
+
+                int32_t rc = orig_streamWrite(s, scratch, chunk, timeoutNanos);
+                if (rc < 0) {
+                    written_total = (written_total > 0) ? written_total : rc;
+                    break;
+                }
+                written_total += rc;
+                if (rc < chunk) break;
+            }
+
             pthread_mutex_lock(&g_aaudio_mu);
             StreamState *st2 = find_stream_locked(s);
             if (st2) {
@@ -758,7 +809,7 @@ static int32_t detour_streamWrite(void *s, const void *buffer, int32_t numFrames
                 st2->agc_gain = agc_gain;
             }
             pthread_mutex_unlock(&g_aaudio_mu);
-            return orig_streamWrite(s, scratch, numFrames, timeoutNanos);
+            return written_total;
         }
     }
 
@@ -777,7 +828,7 @@ static int32_t detour_getUsage(void *s) {
     if (!g_in_internal && (u == AAUDIO_USAGE_GAME || u == AAUDIO_USAGE_MEDIA)) {
         pthread_mutex_lock(&g_aaudio_mu);
         StreamState *st = find_stream_locked(s);
-        if (st && st->route_mode != 2) u = st->orig_usage;
+        if (st) u = st->orig_usage;
         pthread_mutex_unlock(&g_aaudio_mu);
     }
     return u;
@@ -788,7 +839,7 @@ static int32_t detour_getPerformanceMode(void *s) {
     if (!g_in_internal) {
         pthread_mutex_lock(&g_aaudio_mu);
         StreamState *st = find_stream_locked(s);
-        if (st && st->route_mode != 2) p = st->orig_perf;
+        if (st) p = st->orig_perf;
         pthread_mutex_unlock(&g_aaudio_mu);
     }
     return p;
@@ -798,18 +849,21 @@ static int32_t detour_closeStream(void *s) {
     int32_t rc = orig_closeStream(s);
     pthread_mutex_lock(&g_aaudio_mu);
     CallbackSlot *slot = remove_stream_locked(s);
-    if (slot) slot->active = false;
+    if (slot) {
+        slot->active = false;
+        slot->orphaned = false;
+    }
     pthread_mutex_unlock(&g_aaudio_mu);
     return rc;
 }
 
 /* ---- Binder (IAudioService) hook: blocks HFP/SCO & optional audio-focus ducking ---- */
-static volatile int32_t g_tx_setMode = -1;
-static volatile int32_t g_tx_setCommunicationDevice = -1;
-static volatile int32_t g_tx_startBluetoothSco = -1;
-static volatile int32_t g_tx_setBluetoothScoOn = -1;
-static volatile int32_t g_tx_setSpeakerphoneOn = -1;
-static volatile int32_t g_tx_requestAudioFocus = -1;
+static int32_t g_tx_setMode = -1;
+static int32_t g_tx_setCommunicationDevice = -1;
+static int32_t g_tx_startBluetoothSco = -1;
+static int32_t g_tx_setBluetoothScoOn = -1;
+static int32_t g_tx_setSpeakerphoneOn = -1;
+static int32_t g_tx_requestAudioFocus = -1;
 
 static const uint8_t *(*fn_parcel_data)(const void *) = NULL;
 static size_t (*fn_parcel_dataSize)(const void *) = NULL;
@@ -835,13 +889,19 @@ static int find_audio_service_token_end(const uint8_t *buf, size_t len) {
 
 static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, void *reply, uint32_t flags) {
     int32_t c = (int32_t)code;
-    bool is_target = (c > 0) &&
-                     ((c == g_tx_setMode) ||
-                      (c == g_tx_setCommunicationDevice) ||
-                      (c == g_tx_startBluetoothSco) ||
-                      (c == g_tx_setBluetoothScoOn) ||
-                      (c == g_tx_setSpeakerphoneOn) ||
-                      (c == g_tx_requestAudioFocus));
+    if (c <= 0 || !hooks_active_for_bt()) {
+        return orig_bp_transact(self, code, data, reply, flags);
+    }
+
+    int32_t tx_setMode = __atomic_load_n(&g_tx_setMode, __ATOMIC_RELAXED);
+    int32_t tx_setCommDev = __atomic_load_n(&g_tx_setCommunicationDevice, __ATOMIC_RELAXED);
+    int32_t tx_startSco = __atomic_load_n(&g_tx_startBluetoothSco, __ATOMIC_RELAXED);
+    int32_t tx_setScoOn = __atomic_load_n(&g_tx_setBluetoothScoOn, __ATOMIC_RELAXED);
+    int32_t tx_setSpkOn = __atomic_load_n(&g_tx_setSpeakerphoneOn, __ATOMIC_RELAXED);
+    int32_t tx_reqFocus = __atomic_load_n(&g_tx_requestAudioFocus, __ATOMIC_RELAXED);
+
+    bool is_target = (c == tx_setMode) || (c == tx_setCommDev) || (c == tx_startSco) ||
+                     (c == tx_setScoOn) || (c == tx_setSpkOn) || (c == tx_reqFocus);
 
     if (is_target && data && fn_parcel_data && fn_parcel_dataSize) {
         const uint8_t *raw = fn_parcel_data(data);
@@ -853,30 +913,46 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
                 memcpy(&arg0, raw + arg_off, sizeof(int32_t));
             }
 
-            if (c == g_tx_setMode) {
+            if (c == tx_setMode) {
                 if (arg0 == 3 /* MODE_IN_COMMUNICATION */) {
                     if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
                     sb_log(2, "[HFPFix] Blocked IAudioService.setMode(MODE_IN_COMMUNICATION)");
                     return 0;
                 }
-            } else if (c == g_tx_setCommunicationDevice) {
+            } else if (c == tx_setCommDev) {
                 if (reply && fn_parcel_writeInt32) {
                     fn_parcel_writeInt32(reply, 0);
                     fn_parcel_writeInt32(reply, 1);
                 }
                 sb_log(2, "[HFPFix] Blocked IAudioService.setCommunicationDevice");
                 return 0;
-            } else if (c == g_tx_startBluetoothSco) {
+            } else if (c == tx_startSco) {
                 if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
                 sb_log(2, "[HFPFix] Blocked IAudioService.startBluetoothSco");
                 return 0;
-            } else if (c == g_tx_setBluetoothScoOn || c == g_tx_setSpeakerphoneOn) {
+            } else if (c == tx_setScoOn) {
                 if (arg0 != 0) {
                     if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
-                    sb_log(2, "[HFPFix] Blocked IAudioService SCO/speakerphone switch");
+                    sb_log(2, "[HFPFix] Blocked IAudioService.setBluetoothScoOn(true)");
                     return 0;
                 }
-            } else if (c == g_tx_requestAudioFocus) {
+            } else if (c == tx_setSpkOn) {
+                /* Android 12+ signature: setSpeakerphoneOn(IBinder cb, boolean on, ...)
+                   Android 8-11 signature: setSpeakerphoneOn(boolean on) */
+                int32_t spk_on = arg0;
+                uint32_t u0 = (uint32_t)arg0;
+                if (u0 == BINDER_TYPE_BINDER || u0 == BINDER_TYPE_HANDLE) {
+                    spk_on = 0;
+                    if ((size_t)arg_off + FLAT_BINDER_OBJ_SIZE + 4u <= sz) {
+                        memcpy(&spk_on, raw + arg_off + FLAT_BINDER_OBJ_SIZE, sizeof(int32_t));
+                    }
+                }
+                if (spk_on != 0) {
+                    if (reply && fn_parcel_writeInt32) fn_parcel_writeInt32(reply, 0);
+                    sb_log(2, "[HFPFix] Blocked IAudioService.setSpeakerphoneOn(true)");
+                    return 0;
+                }
+            } else if (c == tx_reqFocus) {
                 if (__atomic_load_n(&g_anti_ducking, __ATOMIC_RELAXED) != 0) {
                     if (reply && fn_parcel_writeInt32) {
                         fn_parcel_writeInt32(reply, 0);
@@ -892,7 +968,7 @@ static int32_t detour_bp_transact(void *self, uint32_t code, const void *data, v
     return orig_bp_transact(self, code, data, reply, flags);
 }
 
-/* ---- JNI helper: resolve Binder codes + Call/Media volume sync thread ---- */
+/* ---- JNI helpers: Binder code resolution + Call/Media volume sync + BT state ---- */
 static JavaVM *find_java_vm(void) {
     typedef jint (*GetVMsFn)(JavaVM **, jsize, jsize *);
     GetVMsFn get_vms = (GetVMsFn)dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs");
@@ -915,14 +991,118 @@ static int32_t read_static_int(JNIEnv *env, jclass cls, const char *name) {
     return fid ? (*env)->GetStaticIntField(env, cls, fid) : -1;
 }
 
+static bool resolve_binder_codes(JNIEnv *env) {
+    if (!env) return false;
+    if ((*env)->PushLocalFrame(env, 16) != 0) return false;
+
+    bool ok = false;
+    jclass stub = (*env)->FindClass(env, "android/media/IAudioService$Stub");
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        stub = NULL;
+    }
+    if (stub) {
+        int32_t sm = read_static_int(env, stub, "TRANSACTION_setMode");
+        int32_t cd = read_static_int(env, stub, "TRANSACTION_setCommunicationDevice");
+        int32_t ss = read_static_int(env, stub, "TRANSACTION_startBluetoothSco");
+        int32_t sb = read_static_int(env, stub, "TRANSACTION_setBluetoothScoOn");
+        int32_t sp = read_static_int(env, stub, "TRANSACTION_setSpeakerphoneOn");
+        int32_t rf = read_static_int(env, stub, "TRANSACTION_requestAudioFocus");
+
+        __atomic_store_n(&g_tx_setMode, sm, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tx_setCommunicationDevice, cd, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tx_startBluetoothSco, ss, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tx_setBluetoothScoOn, sb, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tx_setSpeakerphoneOn, sp, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tx_requestAudioFocus, rf, __ATOMIC_RELAXED);
+
+        char buf[200];
+        snprintf(buf, sizeof(buf),
+                 "[HFPFix] Binder codes: setMode=%d setCommDev=%d startSco=%d setSco=%d setSpk=%d reqFocus=%d",
+                 sm, cd, ss, sb, sp, rf);
+        sb_log(2, buf);
+        ok = (sm > 0);
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return ok;
+}
+
+static bool worker_is_stopping(void) {
+    pthread_mutex_lock(&g_worker_mu);
+    bool s = g_worker_stop;
+    pthread_mutex_unlock(&g_worker_mu);
+    return s;
+}
+
+static bool worker_wait_ms(int ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&g_worker_mu);
+    if (!g_worker_stop && !g_worker_wake) {
+        pthread_cond_timedwait(&g_worker_cv, &g_worker_mu, &ts);
+    }
+    g_worker_wake = false;
+    bool stopping = g_worker_stop;
+    pthread_mutex_unlock(&g_worker_mu);
+    return !stopping;
+}
+
+static bool query_bt_connected(JNIEnv *env, jobject am, jmethodID m_a2dp_on,
+                               jmethodID m_get_devices, jmethodID m_dev_get_type) {
+    if (m_a2dp_on) {
+        jboolean on = (*env)->CallBooleanMethod(env, am, m_a2dp_on);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else if (on) {
+            return true;
+        }
+    }
+
+    if (m_get_devices && m_dev_get_type) {
+        /* GET_DEVICES_OUTPUTS = 2; TYPE_BLUETOOTH_A2DP = 8, TYPE_BLE_HEADSET = 26 */
+        jobjectArray arr = (jobjectArray)(*env)->CallObjectMethod(env, am, m_get_devices, (jint)2);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else if (arr) {
+            jsize len = (*env)->GetArrayLength(env, arr);
+            for (jsize i = 0; i < len; i++) {
+                jobject dev = (*env)->GetObjectArrayElement(env, arr, i);
+                if (dev) {
+                    jint t = (*env)->CallIntMethod(env, dev, m_dev_get_type);
+                    bool is_bt = false;
+                    if ((*env)->ExceptionCheck(env)) {
+                        (*env)->ExceptionClear(env);
+                    } else if (t == 8 || t == 26) {
+                        is_bt = true;
+                    }
+                    (*env)->DeleteLocalRef(env, dev);
+                    if (is_bt) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static float stream_rel_db(JNIEnv *env, jobject am, jmethodID m_get_db,
-                           jint stream_type, jint idx, jint max_idx, jint dev_type,
-                           float fallback_span_db, bool *used_fallback) {
-    if (used_fallback) *used_fallback = false;
-    if (max_idx <= 0) return 0.0f;
+                           jint stream_type, jint idx, jint min_idx, jint max_idx,
+                           jint dev_type, bool use_system_db, float fallback_span_db,
+                           bool *used_avrcp_curve) {
+    if (used_avrcp_curve) *used_avrcp_curve = false;
+    if (max_idx <= min_idx) return 0.0f;
     if (idx >= max_idx) return 0.0f;
 
-    if (m_get_db) {
+    if (use_system_db && m_get_db) {
+        jint probe_min = (min_idx > 0) ? min_idx : 1;
+        if (probe_min > max_idx) probe_min = max_idx;
+
         jfloat db_cur = (*env)->CallFloatMethod(env, am, m_get_db, stream_type, idx, dev_type);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
@@ -931,13 +1111,12 @@ static float stream_rel_db(JNIEnv *env, jobject am, jmethodID m_get_db,
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
             } else {
-                jfloat db_min = (*env)->CallFloatMethod(env, am, m_get_db, stream_type, 1, dev_type);
+                jfloat db_min = (*env)->CallFloatMethod(env, am, m_get_db, stream_type, probe_min, dev_type);
                 if ((*env)->ExceptionCheck(env)) {
                     (*env)->ExceptionClear(env);
                 } else if (is_finite_f(db_cur) && is_finite_f(db_max) && is_finite_f(db_min)) {
-                    /* Bluetooth Absolute Volume (AVRCP) often reports a flat 0 dB software table.
-                       Only trust Android's dB table if step 1..max spans at least 6 dB. */
-                    if (max_idx <= 1 || (db_max - db_min) >= 6.0f) {
+                    /* Only trust system dB table if it isn't flat (< 6 dB across range) */
+                    if (max_idx <= probe_min || (db_max - db_min) >= 6.0f) {
                         float rel = db_cur - db_max;
                         if (rel > 0.0f) rel = 0.0f;
                         return rel;
@@ -947,8 +1126,9 @@ static float stream_rel_db(JNIEnv *env, jobject am, jmethodID m_get_db,
         }
     }
 
-    if (used_fallback) *used_fallback = true;
-    float ratio = (float)idx / (float)max_idx;
+    if (used_avrcp_curve) *used_avrcp_curve = true;
+    float denom = (float)(max_idx - min_idx);
+    float ratio = (denom > 0.0f) ? ((float)(idx - min_idx) / denom) : 1.0f;
     if (ratio < 0.0f) ratio = 0.0f;
     if (ratio > 1.0f) ratio = 1.0f;
     return -fallback_span_db * (1.0f - ratio);
@@ -968,38 +1148,22 @@ static void *jni_worker_thread(void *arg) {
         return NULL;
     }
 
-    /* 1. Resolve IAudioService$Stub transaction codes */
-    if ((*env)->PushLocalFrame(env, 16) == 0) {
-        jclass stub = (*env)->FindClass(env, "android/media/IAudioService$Stub");
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->ExceptionClear(env);
-            stub = NULL;
+    /* 1. Ensure Binder transaction codes are resolved (if sync init couldn't attach) */
+    if (__atomic_load_n(&g_tx_setMode, __ATOMIC_RELAXED) <= 0) {
+        if (!resolve_binder_codes(env)) {
+            sb_log(1, "[HFPFix] Could not resolve android.media.IAudioService$Stub");
         }
-        if (stub) {
-            g_tx_setMode = read_static_int(env, stub, "TRANSACTION_setMode");
-            g_tx_setCommunicationDevice = read_static_int(env, stub, "TRANSACTION_setCommunicationDevice");
-            g_tx_startBluetoothSco = read_static_int(env, stub, "TRANSACTION_startBluetoothSco");
-            g_tx_setBluetoothScoOn = read_static_int(env, stub, "TRANSACTION_setBluetoothScoOn");
-            g_tx_setSpeakerphoneOn = read_static_int(env, stub, "TRANSACTION_setSpeakerphoneOn");
-            g_tx_requestAudioFocus = read_static_int(env, stub, "TRANSACTION_requestAudioFocus");
-
-            char buf[200];
-            snprintf(buf, sizeof(buf),
-                     "[HFPFix] Binder codes: setMode=%d setCommDev=%d startSco=%d setSco=%d setSpk=%d reqFocus=%d",
-                     g_tx_setMode, g_tx_setCommunicationDevice, g_tx_startBluetoothSco,
-                     g_tx_setBluetoothScoOn, g_tx_setSpeakerphoneOn, g_tx_requestAudioFocus);
-            sb_log(2, buf);
-        } else {
-            sb_log(1, "[HFPFix] Could not find android.media.IAudioService$Stub");
-        }
-        (*env)->PopLocalFrame(env, NULL);
     }
 
-    /* 2. Acquire AudioManager */
+    /* 2. Acquire AudioManager (cancelable via worker_wait_ms) */
     jobject am_global = NULL;
     jmethodID m_get_vol = NULL;
+    jmethodID m_get_min = NULL;
     jmethodID m_get_max = NULL;
     jmethodID m_get_db = NULL;
+    jmethodID m_a2dp_on = NULL;
+    jmethodID m_get_devices = NULL;
+    jmethodID m_dev_get_type = NULL;
 
     for (int attempt = 0; attempt < 20 && !am_global; attempt++) {
         if ((*env)->PushLocalFrame(env, 16) == 0) {
@@ -1021,8 +1185,27 @@ static void *jni_worker_thread(void *arg) {
                         m_get_vol = (*env)->GetMethodID(env, am_cls, "getStreamVolume", "(I)I");
                         m_get_max = (*env)->GetMethodID(env, am_cls, "getStreamMaxVolume", "(I)I");
                         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_get_vol = NULL; }
+
+                        m_get_min = (*env)->GetMethodID(env, am_cls, "getStreamMinVolume", "(I)I");
+                        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_get_min = NULL; }
+
                         m_get_db = (*env)->GetMethodID(env, am_cls, "getStreamVolumeDb", "(III)F");
                         if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_get_db = NULL; }
+
+                        m_a2dp_on = (*env)->GetMethodID(env, am_cls, "isBluetoothA2dpOn", "()Z");
+                        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_a2dp_on = NULL; }
+
+                        m_get_devices = (*env)->GetMethodID(env, am_cls, "getDevices", "(I)[Landroid/media/AudioDeviceInfo;");
+                        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_get_devices = NULL; }
+                        if (m_get_devices) {
+                            jclass dev_cls = (*env)->FindClass(env, "android/media/AudioDeviceInfo");
+                            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); dev_cls = NULL; }
+                            if (dev_cls) {
+                                m_dev_get_type = (*env)->GetMethodID(env, dev_cls, "getType", "()I");
+                                if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); m_dev_get_type = NULL; }
+                            }
+                        }
+
                         if (m_get_vol && m_get_max) {
                             am_global = (*env)->NewGlobalRef(env, am);
                         }
@@ -1031,7 +1214,7 @@ static void *jni_worker_thread(void *arg) {
             }
             (*env)->PopLocalFrame(env, NULL);
         }
-        if (!am_global) usleep(250000);
+        if (!am_global && !worker_wait_ms(250)) break;
     }
 
     if (!am_global) {
@@ -1047,52 +1230,67 @@ static void *jni_worker_thread(void *arg) {
     const jint TYPE_BUILTIN_EARPIECE = 1;
     const jint TYPE_BLUETOOTH_A2DP = 8;
 
-    while (1) {
-        bool in_call = g_api_valid && (__atomic_load_n(&g_active_out_streams, __ATOMIC_RELAXED) > 0);
-        if (!in_call) {
-            usleep(500000);
-            continue;
+    int bt_tick = 0;
+    while (!worker_is_stopping()) {
+        bool bt_only = (__atomic_load_n(&g_bt_only, __ATOMIC_RELAXED) != 0);
+        bool in_call = (__atomic_load_n(&g_active_out_streams, __ATOMIC_RELAXED) > 0);
+        bool sync_on = (__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED) != 0);
+
+        /* Poll BT status every ~500 ms when btOnly is enabled (or immediately on start) */
+        if (bt_only && (bt_tick <= 0) && (*env)->PushLocalFrame(env, 32) == 0) {
+            bool bt = query_bt_connected(env, am_global, m_a2dp_on, m_get_devices, m_dev_get_type);
+            __atomic_store_n(&g_bt_connected, bt ? 1 : 0, __ATOMIC_RELAXED);
+            (*env)->PopLocalFrame(env, NULL);
+            bt_tick = 5;
         }
 
-        if ((*env)->PushLocalFrame(env, 8) == 0) {
-            jint call_vol = (*env)->CallIntMethod(env, am_global, m_get_vol, STREAM_VOICE_CALL);
-            jint call_max = (*env)->CallIntMethod(env, am_global, m_get_max, STREAM_VOICE_CALL);
-            jint media_vol = (*env)->CallIntMethod(env, am_global, m_get_vol, STREAM_MUSIC);
-            jint media_max = (*env)->CallIntMethod(env, am_global, m_get_max, STREAM_MUSIC);
+        if (in_call && sync_on) {
+            if ((*env)->PushLocalFrame(env, 8) == 0) {
+                jint call_vol = (*env)->CallIntMethod(env, am_global, m_get_vol, STREAM_VOICE_CALL);
+                jint call_max = (*env)->CallIntMethod(env, am_global, m_get_max, STREAM_VOICE_CALL);
+                jint media_vol = (*env)->CallIntMethod(env, am_global, m_get_vol, STREAM_MUSIC);
+                jint media_max = (*env)->CallIntMethod(env, am_global, m_get_max, STREAM_MUSIC);
+                jint call_min = 1;
+                jint media_min = 0;
+                if (m_get_min) {
+                    call_min = (*env)->CallIntMethod(env, am_global, m_get_min, STREAM_VOICE_CALL);
+                    media_min = (*env)->CallIntMethod(env, am_global, m_get_min, STREAM_MUSIC);
+                }
 
-            if ((*env)->ExceptionCheck(env)) {
-                (*env)->ExceptionClear(env);
-            } else if (call_max > 0 && media_max > 0) {
-                __atomic_store_n(&g_stat_call_vol, (int32_t)call_vol, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_stat_call_max, (int32_t)call_max, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_stat_media_vol, (int32_t)media_vol, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_stat_media_max, (int32_t)media_max, __ATOMIC_RELAXED);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                } else if (call_max > 0 && media_max > 0) {
+                    if (call_min < 0 || call_min >= call_max) call_min = 0;
+                    if (media_min < 0 || media_min >= media_max) media_min = 0;
 
-                int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
-                if (pct < 100) pct = 100;
-                if (pct > 400) pct = 400;
-                float base_boost = (float)pct * 0.01f;
+                    __atomic_store_n(&g_stat_call_vol, (int32_t)call_vol, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_stat_call_max, (int32_t)call_max, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_stat_media_vol, (int32_t)media_vol, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_stat_media_max, (int32_t)media_max, __ATOMIC_RELAXED);
 
-                int32_t span_i = __atomic_load_n(&g_comp_span_db, __ATOMIC_RELAXED);
-                if (span_i < 18) span_i = 18;
-                if (span_i > 48) span_i = 48;
-                float span_db = (float)span_i;
+                    int32_t pct = __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED);
+                    if (pct < 100) pct = 100;
+                    if (pct > 400) pct = 400;
+                    float base_boost = (float)pct * 0.01f;
 
-                float effective = base_boost;
-                bool used_avrcp = false;
+                    int32_t span_cfg = __atomic_load_n(&g_comp_span_db, __ATOMIC_RELAXED);
+                    bool use_sys_db = (span_cfg == 0);
+                    float span_db = use_sys_db ? 36.0f : (float)span_cfg;
+                    if (span_db < 18.0f) span_db = 18.0f;
+                    if (span_db > 48.0f) span_db = 48.0f;
 
-                if (__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED) != 0) {
-                    if (call_vol <= 0) {
-                        effective = 0.0f;
-                    } else {
+                    float effective = 0.0f;
+                    bool used_avrcp = false;
+
+                    if (call_vol > 0) {
                         float call_db = stream_rel_db(env, am_global, m_get_db,
-                                                      STREAM_VOICE_CALL, call_vol, call_max,
-                                                      TYPE_BUILTIN_EARPIECE, 30.0f, NULL);
+                                                      STREAM_VOICE_CALL, call_vol, call_min, call_max,
+                                                      TYPE_BUILTIN_EARPIECE, true, 30.0f, NULL);
                         float media_db = 0.0f;
-                        if (media_vol > 0) {
+                        if (media_vol > media_min) {
                             media_db = stream_rel_db(env, am_global, m_get_db,
-                                                     STREAM_MUSIC, media_vol, media_max,
-                                                     TYPE_BLUETOOTH_A2DP, span_db, &used_avrcp);
+                                                     STREAM_MUSIC, media_vol, media_min, media_max,
+                                                     TYPE_BLUETOOTH_A2DP, use_sys_db, span_db, &used_avrcp);
                             if (media_db < -36.0f) media_db = -36.0f;
                         }
                         float comp_db = call_db - media_db;
@@ -1100,17 +1298,21 @@ static void *jni_worker_thread(void *arg) {
                         if (effective > 24.0f) effective = 24.0f;
                         if (effective < 0.0f) effective = 0.0f;
                     }
+
+                    __atomic_store_n(&g_stat_avrcp_mode, used_avrcp ? 1 : 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_effective_gain_x1000, (int32_t)(effective * 1000.0f + 0.5f), __ATOMIC_RELAXED);
                 }
-
-                __atomic_store_n(&g_stat_avrcp_fallback, used_avrcp ? 1 : 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_effective_gain_x1000, (int32_t)(effective * 1000.0f + 0.5f), __ATOMIC_RELAXED);
+                (*env)->PopLocalFrame(env, NULL);
             }
-            (*env)->PopLocalFrame(env, NULL);
+            bt_tick--;
+            if (!worker_wait_ms(100)) break;
+        } else {
+            bt_tick = 0;
+            if (!worker_wait_ms(500)) break;
         }
-
-        usleep(100000); /* 100 ms */
     }
 
+    (*env)->DeleteGlobalRef(env, am_global);
     (*vm)->DetachCurrentThread(vm);
     return NULL;
 }
@@ -1123,14 +1325,15 @@ static bool hook_sym(void *target, void *detour, void **orig) {
 /* ---- Sunbird JS -> native call exports ---- */
 static void apply_kv(const char *key, int val) {
     if (strcmp(key, "route") == 0) {
-        if (val < 0) val = 0;
-        if (val > 2) val = 2;
+        if (val != 0 && val != 1) val = 0;
         __atomic_store_n(&g_route_mode, val, __ATOMIC_RELAXED);
     } else if (strcmp(key, "sync") == 0) {
         __atomic_store_n(&g_sync_call_vol, val ? 1 : 0, __ATOMIC_RELAXED);
     } else if (strcmp(key, "comp") == 0) {
-        if (val < 18) val = 18;
-        if (val > 48) val = 48;
+        if (val != 0) {
+            if (val < 18) val = 18;
+            if (val > 48) val = 48;
+        }
         __atomic_store_n(&g_comp_span_db, val, __ATOMIC_RELAXED);
     } else if (strcmp(key, "gain") == 0) {
         if (val < 100) val = 100;
@@ -1144,8 +1347,12 @@ static void apply_kv(const char *key, int val) {
     } else if (strcmp(key, "agc") == 0) {
         __atomic_store_n(&g_auto_level, val ? 1 : 0, __ATOMIC_RELAXED);
     } else if (strcmp(key, "mic") == 0) {
-        if (val != 0 && val != 1 && val != 6) val = 1;
+        if (val != 0 && val != AAUDIO_INPUT_PRESET_GENERIC && val != AAUDIO_INPUT_PRESET_VOICE_RECOGNITION) {
+            val = AAUDIO_INPUT_PRESET_GENERIC;
+        }
         __atomic_store_n(&g_mic_preset, val, __ATOMIC_RELAXED);
+    } else if (strcmp(key, "btonly") == 0) {
+        __atomic_store_n(&g_bt_only, val ? 1 : 0, __ATOMIC_RELAXED);
     }
 }
 
@@ -1173,16 +1380,19 @@ void sunbird_set_config(const uint8_t *arg, size_t len, SunbirdReplyFn reply, vo
         p = sep + 1;
     }
 
-    char msg[160];
+    worker_wake_now();
+
+    char msg[192];
     snprintf(msg, sizeof(msg),
-             "[HFPFix] Config: route=%d sync=%d comp=%ddB gain=%d%% duck=%d agc=%d mic=%d",
+             "[HFPFix] Config: route=%d sync=%d comp=%d gain=%d%% duck=%d agc=%d mic=%d btonly=%d",
              __atomic_load_n(&g_route_mode, __ATOMIC_RELAXED),
              __atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED),
              __atomic_load_n(&g_comp_span_db, __ATOMIC_RELAXED),
              __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED),
              __atomic_load_n(&g_anti_ducking, __ATOMIC_RELAXED),
              __atomic_load_n(&g_auto_level, __ATOMIC_RELAXED),
-             __atomic_load_n(&g_mic_preset, __ATOMIC_RELAXED));
+             __atomic_load_n(&g_mic_preset, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_bt_only, __ATOMIC_RELAXED));
     sb_log(2, msg);
 
     if (reply) reply(slot, (const uint8_t *)"ok", 2);
@@ -1197,28 +1407,48 @@ void sunbird_get_status(const uint8_t *arg, size_t len, SunbirdReplyFn reply, vo
     int32_t streams = __atomic_load_n(&g_active_out_streams, __ATOMIC_RELAXED);
     int32_t mode = streams > 0 ? __atomic_load_n(&g_stat_active_mode, __ATOMIC_RELAXED)
                                : __atomic_load_n(&g_route_mode, __ATOMIC_RELAXED);
-    const char *mode_name = (mode == 2) ? "Voice (Valenced)"
-                          : (mode == 1) ? "A2DP Media" : "A2DP Game";
+    const char *mode_name = (mode == 1) ? "A2DP Media" : "A2DP Game";
+    const char *binder_warn = (__atomic_load_n(&g_tx_setMode, __ATOMIC_RELAXED) > 0) ? "" : " | Binder: MISSING";
+    bool bt_only = (__atomic_load_n(&g_bt_only, __ATOMIC_RELAXED) != 0);
+    const char *bt_str = bt_only
+        ? (__atomic_load_n(&g_bt_connected, __ATOMIC_RELAXED) ? " | BT: On" : " | BT: Off")
+        : "";
 
-    char out[220];
+    char out[256];
     if (streams <= 0) {
-        snprintf(out, sizeof(out),
-                 "Idle | Mode: %s | Boost: %d%% | Comp: %ddB",
-                 mode_name,
-                 __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED),
-                 __atomic_load_n(&g_comp_span_db, __ATOMIC_RELAXED));
+        int32_t comp = __atomic_load_n(&g_comp_span_db, __ATOMIC_RELAXED);
+        if (comp == 0) {
+            snprintf(out, sizeof(out),
+                     "Idle | %s | Boost %d%% | Comp Auto%s%s",
+                     mode_name,
+                     __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED),
+                     bt_str, binder_warn);
+        } else {
+            snprintf(out, sizeof(out),
+                     "Idle | %s | Boost %d%% | Comp %ddB%s%s",
+                     mode_name,
+                     __atomic_load_n(&g_gain_pct, __ATOMIC_RELAXED),
+                     comp, bt_str, binder_warn);
+        }
     } else {
         int32_t cv = __atomic_load_n(&g_stat_call_vol, __ATOMIC_RELAXED);
         int32_t cm = __atomic_load_n(&g_stat_call_max, __ATOMIC_RELAXED);
         int32_t mv = __atomic_load_n(&g_stat_media_vol, __ATOMIC_RELAXED);
         int32_t mm = __atomic_load_n(&g_stat_media_max, __ATOMIC_RELAXED);
-        float gain = read_target_gain(mode);
-        int32_t avrcp = __atomic_load_n(&g_stat_avrcp_fallback, __ATOMIC_RELAXED);
+        float gain = read_target_gain();
+        bool sync_on = (__atomic_load_n(&g_sync_call_vol, __ATOMIC_RELAXED) != 0);
+        int32_t avrcp = __atomic_load_n(&g_stat_avrcp_mode, __ATOMIC_RELAXED);
 
-        snprintf(out, sizeof(out),
-                 "In Call (%s) | Call %d/%d | Media %d/%d | Gain %.2fx%s",
-                 mode_name, cv, cm, mv, mm, gain,
-                 (mode == 2) ? "" : (avrcp ? " [AVRCP]" : " [dB]"));
+        if (sync_on) {
+            snprintf(out, sizeof(out),
+                     "In Call (%s) | Call %d/%d | Media %d/%d | Gain %.2fx [%s]%s%s",
+                     mode_name, cv, cm, mv, mm, gain,
+                     avrcp ? "AVRCP" : "dB", bt_str, binder_warn);
+        } else {
+            snprintf(out, sizeof(out),
+                     "In Call (%s) | Gain %.2fx [Fixed]%s%s",
+                     mode_name, gain, bt_str, binder_warn);
+        }
     }
 
     reply(slot, (const uint8_t *)out, strlen(out));
@@ -1228,10 +1458,53 @@ void sunbird_get_status(const uint8_t *arg, size_t len, SunbirdReplyFn reply, vo
 __attribute__((visibility("default")))
 int32_t sunbird_native_init(const SunbirdApi *api) {
     if (!api || api->version < 1 || !api->hook) return -1;
-    g_api = *api;
-    g_api_valid = true;
 
-    /* 1. Hook libaaudio.so */
+    /* Cleanly join any previously finished worker thread before re-initializing */
+    pthread_mutex_lock(&g_worker_mu);
+    if (g_worker_joinable) {
+        g_worker_stop = true;
+        pthread_cond_broadcast(&g_worker_cv);
+        pthread_t old_tid = g_worker_tid;
+        g_worker_joinable = false;
+        pthread_mutex_unlock(&g_worker_mu);
+        pthread_join(old_tid, NULL);
+    } else {
+        pthread_mutex_unlock(&g_worker_mu);
+    }
+
+    /* Reset per-session stream/builder tracking; preserve orphaned callback slots safely */
+    pthread_mutex_lock(&g_aaudio_mu);
+    __atomic_add_fetch(&g_plugin_gen, 1, __ATOMIC_RELAXED);
+    memset(g_builders, 0, sizeof(g_builders));
+    memset(g_streams, 0, sizeof(g_streams));
+    for (int i = 0; i < MAX_TRACKED; i++) {
+        if (g_cb_slots[i].active) {
+            g_cb_slots[i].orphaned = true;
+            g_cb_slots[i].active = false;
+        }
+    }
+    __atomic_store_n(&g_active_out_streams, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_aaudio_mu);
+
+    g_api = *api;
+    __atomic_store_n(&g_api_valid, 1, __ATOMIC_RELEASE);
+
+    /* 1. Resolve IAudioService Binder codes synchronously before hooking */
+    JavaVM *vm = find_java_vm();
+    if (vm) {
+        JNIEnv *env = NULL;
+        bool attached = false;
+        jint rc = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+        if (rc == JNI_EDETACHED) {
+            if ((*vm)->AttachCurrentThread(vm, &env, NULL) == JNI_OK && env) {
+                attached = true;
+            }
+        }
+        if (env) resolve_binder_codes(env);
+        if (attached) (*vm)->DetachCurrentThread(vm);
+    }
+
+    /* 2. Hook libaaudio.so (12 inline hooks + 7 helper lookups) */
     void *aaudio = dlopen("libaaudio.so", RTLD_NOW);
     if (aaudio) {
         int hooked = 0;
@@ -1239,7 +1512,6 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setInputPreset"), (void *)detour_setInputPreset, (void **)&orig_setInputPreset);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setUsage"), (void *)detour_setUsage, (void **)&orig_setUsage);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setPerformanceMode"), (void *)detour_setPerformanceMode, (void **)&orig_setPerformanceMode);
-        hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setSharingMode"), (void *)detour_setSharingMode, (void **)&orig_setSharingMode);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setDeviceId"), (void *)detour_setDeviceId, (void **)&orig_setDeviceId);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_setDataCallback"), (void *)detour_setDataCallback, (void **)&orig_setDataCallback);
         hooked += hook_sym(dlsym(aaudio, "AAudioStreamBuilder_openStream"), (void *)detour_openStream, (void **)&orig_openStream);
@@ -1249,8 +1521,8 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
         hooked += hook_sym(dlsym(aaudio, "AAudioStream_close"), (void *)detour_closeStream, (void **)&orig_closeStream);
         hooked += hook_sym(dlsym(aaudio, "AAudioStream_write"), (void *)detour_streamWrite, (void **)&orig_streamWrite);
 
+        fn_setSharingMode = dlsym(aaudio, "AAudioStreamBuilder_setSharingMode");
         fn_setBufferSizeInFrames = dlsym(aaudio, "AAudioStream_setBufferSizeInFrames");
-        fn_getBufferSizeInFrames = dlsym(aaudio, "AAudioStream_getBufferSizeInFrames");
         fn_getBufferCapacityInFrames = dlsym(aaudio, "AAudioStream_getBufferCapacityInFrames");
         fn_getFramesPerBurst = dlsym(aaudio, "AAudioStream_getFramesPerBurst");
         fn_getSampleRate = dlsym(aaudio, "AAudioStream_getSampleRate");
@@ -1258,13 +1530,13 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
         fn_getChannelCount = dlsym(aaudio, "AAudioStream_getChannelCount");
 
         char buf[96];
-        snprintf(buf, sizeof(buf), "[HFPFix] v2.0.0 libaaudio.so hooks active (%d/13)", hooked);
+        snprintf(buf, sizeof(buf), "[HFPFix] libaaudio.so hooks active (%d/12)", hooked);
         sb_log(2, buf);
     } else {
         sb_log(0, "[HFPFix] Failed to open libaaudio.so");
     }
 
-    /* 2. Hook libbinder.so (BpBinder::transact) */
+    /* 3. Hook libbinder.so (BpBinder::transact) */
     bool binder_found = false;
     void *bp_transact = find_loaded_symbol(
         "libbinder.so", "_ZN7android8BpBinder8transactEjRKNS_6ParcelEPS1_j", &binder_found);
@@ -1287,15 +1559,16 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
         sb_log(0, buf);
     }
 
-    /* 3. Start JNI worker thread for Binder code resolution & Call/Media volume sync */
-    if (__atomic_exchange_n(&g_vol_thread_started, 1, __ATOMIC_ACQ_REL) == 0) {
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, jni_worker_thread, NULL) == 0) {
-            pthread_detach(tid);
-        } else {
-            __atomic_store_n(&g_vol_thread_started, 0, __ATOMIC_RELEASE);
-        }
+    /* 4. Start joinable JNI worker thread for Call/Media volume sync & BT state */
+    pthread_mutex_lock(&g_worker_mu);
+    g_worker_stop = false;
+    g_worker_wake = true;
+    if (pthread_create(&g_worker_tid, NULL, jni_worker_thread, NULL) == 0) {
+        g_worker_joinable = true;
+    } else {
+        sb_log(1, "[HFPFix] Failed to start JNI worker thread");
     }
+    pthread_mutex_unlock(&g_worker_mu);
 
     return 0;
 }
@@ -1303,5 +1576,17 @@ int32_t sunbird_native_init(const SunbirdApi *api) {
 __attribute__((visibility("default")))
 void sunbird_native_unload(void) {
     sb_log(2, "[HFPFix] Unloading");
-    g_api_valid = false;
+    __atomic_store_n(&g_api_valid, 0, __ATOMIC_RELEASE);
+
+    pthread_mutex_lock(&g_worker_mu);
+    g_worker_stop = true;
+    pthread_cond_broadcast(&g_worker_cv);
+    bool join = g_worker_joinable;
+    pthread_t tid = g_worker_tid;
+    g_worker_joinable = false;
+    pthread_mutex_unlock(&g_worker_mu);
+
+    if (join) {
+        pthread_join(tid, NULL);
+    }
 }
