@@ -20,6 +20,10 @@ on:
           - minor
           - major
 
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -52,6 +56,11 @@ jobs:
               *)     PATCH=$((PATCH + 1)) ;;
             esac
             NEW_VER="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          JS_VER=$(grep -m1 -oE '^// @version [0-9]+\.[0-9]+\.[0-9]+' bluetooth-hfp-fix.js | awk '{print $3}' || true)
+          if [ -n "$JS_VER" ] && [ "$(printf '%s\n%s\n' "$NEW_VER" "$JS_VER" | sort -V | tail -n1)" = "$JS_VER" ]; then
+            NEW_VER="$JS_VER"
           fi
 
           NEW_TAG="v${NEW_VER}"
@@ -89,7 +98,7 @@ jobs:
           NEW_VER="${{ steps.meta.outputs.new_ver }}"
 
           sed -i -E "s|^// @version .*|// @version ${NEW_VER}|" bluetooth-hfp-fix.js
-          sed -i -E "s/(__SHA256_PLACEHOLDER__|[0-9a-fA-F]{64})/${SO_SHA}/g" bluetooth-hfp-fix.js
+          sed -i -E "s/^(const SO_SHA256 = )\"(__SHA256_PLACEHOLDER__|[0-9a-fA-F]{64})\";/\1\"${SO_SHA}\";/" bluetooth-hfp-fix.js
           sed -i "s|Nu-lled/Bluetooth-HFP-Fix-Sunbird|${GITHUB_REPOSITORY}|g" bluetooth-hfp-fix.js
 
           grep -q "$SO_SHA" bluetooth-hfp-fix.js || { echo "Failed to stamp SHA-256"; exit 1; }
