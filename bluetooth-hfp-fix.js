@@ -1,18 +1,24 @@
 // @name Bluetooth HFP Fix
 // @description Keeps Bluetooth headphones in A2DP stereo during Discord voice calls with independent call volume
-// @version 1.0.8
+// @version 2.0.0
 // @author Nu-lled
 // @platform android-arm64
 // @permissions native
 
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
-const SO_SHA256 = "988c55a6945df494723ff38e88da04cfc4b4fed683f6313c9223e62e75a64b02";
+const SO_SHA256 = "__SHA256_PLACEHOLDER__";
 
 let loadedLibId = null;
+let unloaded = false;
 
 function callNative(fn, arg = "") {
-  if (loadedLibId !== null && phoenix.native && typeof phoenix.native.call === "function") {
+  if (
+    !unloaded &&
+    loadedLibId !== null &&
+    phoenix.native &&
+    typeof phoenix.native.call === "function"
+  ) {
     try {
       return phoenix.native.call(loadedLibId, fn, String(arg));
     } catch (err) {
@@ -31,6 +37,7 @@ function pushConfig(overrides = {}) {
     duck: (overrides.antiDucking ?? settings.antiDucking) ? "1" : "0",
     agc: (overrides.autoLevel ?? settings.autoLevel) ? "1" : "0",
     mic: overrides.micPreset ?? settings.micPreset ?? "1",
+    btonly: (overrides.btOnly ?? settings.btOnly) ? "1" : "0",
   };
 
   const payload = Object.entries(cfg)
@@ -43,7 +50,7 @@ const settings = phoenix.settings.define({
   syncCallVolume: {
     title: "Separate Call Volume",
     description:
-      "Links Discord voice to Android's Call slider and cancels Media slider changes in A2DP modes",
+      "Links Discord voice to Android's Call slider and cancels Media slider changes",
     type: "switch",
     default: true,
     onChange(value) {
@@ -68,6 +75,16 @@ const settings = phoenix.settings.define({
       pushConfig({ autoLevel: value });
     },
   },
+  btOnly: {
+    title: "Only Active on Bluetooth",
+    description:
+      "Bypass hooks when no Bluetooth headset is connected so speakerphone/earpiece work normally",
+    type: "switch",
+    default: false,
+    onChange(value) {
+      pushConfig({ btOnly: value });
+    },
+  },
   checkStatus: {
     title: "Check Live Audio Status",
     type: "button",
@@ -87,7 +104,6 @@ const settings = phoenix.settings.define({
     default: "0",
     options: [
       { value: "0", label: "A2DP Stereo — Low Latency (Recommended)" },
-      { value: "2", label: "Voice Stream — Valenced Style (Media never touches call)" },
       { value: "1", label: "A2DP Stereo — Normal Media (Anti-crackle fallback)" },
     ],
     onChange(value) {
@@ -99,11 +115,12 @@ const settings = phoenix.settings.define({
     type: "select",
     default: "36",
     options: [
-      { value: "24", label: "24 dB (Light)" },
-      { value: "30", label: "30 dB (Medium)" },
-      { value: "36", label: "36 dB (Recommended)" },
-      { value: "42", label: "42 dB (Strong)" },
-      { value: "48", label: "48 dB (Maximum)" },
+      { value: "0", label: "Auto (System dB table + AVRCP fallback)" },
+      { value: "24", label: "24 dB (Light AVRCP)" },
+      { value: "30", label: "30 dB (Medium AVRCP)" },
+      { value: "36", label: "36 dB (Recommended AVRCP)" },
+      { value: "42", label: "42 dB (Strong AVRCP)" },
+      { value: "48", label: "48 dB (Maximum AVRCP)" },
     ],
     onChange(value) {
       pushConfig({ compSpan: value });
@@ -140,6 +157,13 @@ const settings = phoenix.settings.define({
   },
 });
 
+if (typeof phoenix.onUnload === "function") {
+  phoenix.onUnload(() => {
+    unloaded = true;
+    loadedLibId = null;
+  });
+}
+
 (async () => {
   if (!phoenix.native || typeof phoenix.native.load !== "function") {
     phoenix.log.info(
@@ -149,14 +173,16 @@ const settings = phoenix.settings.define({
   }
 
   try {
-    loadedLibId = await phoenix.native.load(SO_URL, SO_SHA256);
+    const id = await phoenix.native.load(SO_URL, SO_SHA256);
+    if (unloaded) return;
+    loadedLibId = id;
     pushConfig();
-    phoenix.log.info(
-      `[BluetoothHFPFix] v2.0.0 loaded (library id ${loadedLibId})`
-    );
+    phoenix.log.info(`[BluetoothHFPFix] Native A2DP fix loaded (library id ${loadedLibId})`);
   } catch (err) {
-    phoenix.log.error(
-      `[BluetoothHFPFix] Failed to load native fix: ${err?.message ?? err}`
-    );
+    if (!unloaded) {
+      phoenix.log.error(
+        `[BluetoothHFPFix] Failed to load native fix: ${err?.message ?? err}`
+      );
+    }
   }
 })();
