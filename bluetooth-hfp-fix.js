@@ -7,7 +7,7 @@
 
 const SO_URL =
   "https://github.com/Nu-lled/Bluetooth-HFP-Fix-Sunbird/releases/latest/download/libbluetooth_hfp_fix-arm64.so";
-const SO_SHA256 = "__SHA256_PLACEHOLDER__";
+const SO_SHA256 = "fdd5ba63eb944527c4a521367adccafabb3258a2a4212eb31582cc7f7df4fde1";
 
 let loadedLibId = null;
 let unloaded = false;
